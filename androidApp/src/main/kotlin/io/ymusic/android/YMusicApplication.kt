@@ -444,8 +444,8 @@ class YMusicApplication : Application() {
             cookieJar = cookies,
             settings = settings,
             remoteFeature = { remoteConfig.awaitLoaded().features.getByKey(it) },
-            // Debug builds crash on an engine-thread stall (StrictMode-style); release only logs.
-            strictStints = BuildConfig.DEBUG,
+            // Log slow engine tasks on phones, including during emulator cold starts.
+            strictStints = BuildConfig.DEBUG && AndroidInputMode.isTelevision,
             // Every Sentry event and service call names the engine-js bundle that was live (start + each swap).
             onBackendVersion = { version ->
                 installSentryEngineVersion(version)

@@ -41,7 +41,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -58,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.ymusic.dynamicengine.yt.YtFeedItem
+import io.ymusic.dynamicengine.yt.extractChannelDetail
 import io.ymusic.player.isEnded
 import io.ymusic.player.isPlaying
 import io.ymusic.ui.resources.Res
@@ -68,6 +71,11 @@ import io.ymusic.ui.resources.cd_play
 import io.ymusic.ui.resources.cd_previous
 import io.ymusic.ui.resources.cd_share
 import io.ymusic.ui.resources.playback_failed
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.compose.resources.stringResource
 
 private val shade = Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent, Color(0xEE09050A)))
@@ -103,6 +111,47 @@ internal fun CrimsonVideoCard(item: YtFeedItem, actions: ItemActions, modifier: 
             MoreMenu(actions, hitSize = 48.dp)
         }
     }
+}
+
+@Composable
+internal fun rememberShorts(pager: Pager, coordinator: PlaybackCoordinator): List<YtFeedItem> {
+    val state by pager.state.collectAsStateWithLifecycle()
+    val channels = remember(state) {
+        val items = (state as? Pager.State.Ready)?.sections.orEmpty().flatMap { it.items }
+        if (items.any { it.url == "/shorts/" + it.id }) {
+            emptyList()
+        } else {
+            items.mapNotNull { it.channelId ?: it.channelUrl?.removePrefix("/channel/")?.substringBefore('?') }
+                .filter { it.startsWith("UC") && it.length == 24 }.distinct().take(3)
+        }
+    }
+    var reels by remember(channels) { mutableStateOf(emptyList<YtFeedItem>()) }
+    LaunchedEffect(channels) {
+        reels = coroutineScope {
+            channels.map { channel ->
+                async {
+                    try {
+                        withTimeoutOrNull(12000) {
+                            val engine = coordinator.graph.engines
+                            val path = "/channel/$channel/shorts"
+                            val home = engine.extractChannelDetail(path)
+                            val tab = home.pageTabs.mapNotNull { it.url }
+                                .firstOrNull { it.substringBefore('?') == path && it.contains("params=") }
+                            val page = if (tab == null) home else engine.extractChannelDetail(tab)
+                            page.sections.flatMap { it.items }
+                                .filter { it.kind == YtFeedItem.KIND_VIDEO && it.url == "/shorts/" + it.id }
+                                .take(6)
+                        }.orEmpty()
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                }
+            }.awaitAll().flatten().distinctBy { it.id }
+        }
+    }
+    return reels
 }
 
 @Composable

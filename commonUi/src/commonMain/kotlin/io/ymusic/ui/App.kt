@@ -116,6 +116,8 @@ import io.ymusic.dynamicengine.yt.YtFeedItem
 import io.ymusic.dynamicengine.yt.YtFeedPage
 import io.ymusic.dynamicengine.yt.YtLinkTarget
 import io.ymusic.dynamicengine.yt.YtSection
+import io.ymusic.dynamicengine.yt.YtSectionHeader
+import io.ymusic.dynamicengine.yt.search
 import io.ymusic.dynamicengine.yt.extractAccountLibrary
 import io.ymusic.dynamicengine.yt.extractHomeFeed
 import io.ymusic.dynamicengine.yt.extractMusicBrowse
@@ -1670,7 +1672,26 @@ private fun DiscoverFeed(
                         val page = graph.engines.extractHomeFeed(continuation = continuation, logger = log, refresh = refresh)
                         // Home is a music app's front door: music first (per section —
                         // reordering across sections would tear headers off their items).
-                        if (graph.crimsonPhone) page else page.copy(sections = page.sections.map { it.copy(items = rankMusicFirst(it.items)) })
+                        when {
+                            !graph.crimsonPhone -> page.copy(sections = page.sections.map { it.copy(items = rankMusicFirst(it.items)) })
+                            continuation != null || page.sections.any { it.items.isNotEmpty() } -> page
+                            else -> {
+                                // A fresh account can have no Home results. Keep search continuations out of Home.
+                                val query = "Gaming India"
+                                val videos = try {
+                                    graph.engines.search(query = query).sections.flatMap { it.items }
+                                        .filter { it.kind == YtFeedItem.KIND_VIDEO && !it.live }
+                                        .distinctBy { it.id }.take(20)
+                                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                                    throw cancel
+                                } catch (_: Exception) {
+                                    emptyList()
+                                }
+                                if (videos.isEmpty()) page else YtFeedPage(
+                                    sections = listOf(YtSection(header = YtSectionHeader(title = query), items = videos)),
+                                )
+                            }
+                        }
                     }
                     FeedSession(
                         scope,
@@ -1707,9 +1728,13 @@ private fun DiscoverFeed(
             LocalRemoveFromTopTracks provides removeFromTopTracks,
             LocalVideoHome provides graph.crimsonPhone,
         ) {
+            val shelf = if (graph.crimsonPhone && tab == DiscoverTab.Home) rememberShorts(session.pager, coordinator) else emptyList()
             FeedList(
                 session.pager,
                 coordinator,
+                topContent = if (shelf.isEmpty()) null else {
+                    { ShortsShelf(shelf, coordinator) }
+                },
                 emptyMessage = stringResource(
                     when (tab) {
                         DiscoverTab.Music -> Res.string.discover_no_trending
