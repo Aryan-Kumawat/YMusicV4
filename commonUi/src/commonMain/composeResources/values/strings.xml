@@ -1251,4 +1251,7 @@
     <string name="ymix_store_app_title">Support Development</string>
     <string name="ymix_store_app_body">Purchases go through our Support Development app on Google Play. It's a paid app: buying it also gives your account Premium and ymix tickets. If you already have it, update it.</string>
     <string name="ymix_store_app_open">Open Google Play</string>
+    <string name="browser_config">Browser sign-in needs an OAuth server. Set CRIMSON_ORIGIN and rebuild the app.</string>
+    <string name="browser_intro">Open your browser to import subscriptions and playlists for this session. Private videos and account changes are unavailable.</string>
+    <string name="browser_empty">No matching items in this account.</string>
 </resources>

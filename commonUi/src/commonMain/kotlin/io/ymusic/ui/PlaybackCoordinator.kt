@@ -48,6 +48,24 @@ class PlaybackCoordinator(
 ) {
     val player: Player get() = graph.player
 
+    internal val shortsQueue = androidx.compose.runtime.mutableStateOf<String?>(null)
+
+    internal fun watch(video: YtFeedItem) {
+        if (player.queueLocked.value) return
+        shortsQueue.value = null
+        player.setAudioOnly(false)
+        playNow(video)
+        graph.pip.nowPlayingOpen.value = true
+    }
+
+    internal fun shorts(items: List<YtFeedItem>, index: Int) {
+        if (player.queueLocked.value || index !in items.indices) return
+        player.setAudioOnly(false)
+        playAll(items, index, shuffle = false)
+        shortsQueue.value = player.queue.value.queueId
+        graph.pip.nowPlayingOpen.value = true
+    }
+
     private val log = graph.logger?.fork("player")
     private val playHistory = graph.playHistory
     private val mediaStore = graph.mediaStore
@@ -182,6 +200,11 @@ class PlaybackCoordinator(
         startOnce(queueRequest(QueueOrigin.Single, items, 0, null)) {
             player.setQueue(items, origin = QueueOrigin.Single)
         }
+    }
+
+    internal fun playMusic(videos: List<YtFeedItem>, startIndex: Int = 0, shuffle: Boolean? = null, source: QueueSource? = null) {
+        if (graph.crimsonPhone && !player.queueLocked.value) player.setAudioOnly(true)
+        playAll(videos, startIndex, shuffle, source)
     }
 
     /** Play [videos] as the queue (a playlist page), starting at [startIndex]; [source] loads the rest of

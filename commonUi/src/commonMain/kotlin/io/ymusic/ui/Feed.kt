@@ -707,6 +707,12 @@ private fun androidx.compose.foundation.lazy.LazyListScope.feedSection(
             )
         }
     }
+    if (coordinator.graph.crimsonPhone && section.items.isNotEmpty() &&
+        section.items.all { it.url == "/shorts/" + it.id }
+    ) {
+        item { ShortsShelf(section.items, coordinator) }
+        return
+    }
     // A tag section (Explore's Moods & genres, its entry buttons) is a wrap of navigation pills, not
     // list rows or grid cards. A long wrap (37 mood/genre tiles) collapses to a couple rows behind a
     // "Show more" toggle — the header's chevron and the button below both expand it.

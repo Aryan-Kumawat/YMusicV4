@@ -873,6 +873,7 @@ function shortsItem(lv: Record<string, unknown>): WireFeedItem | null {
     thumbVariants(
       get(lv, "onTap", "innertubeCommand", "reelWatchEndpoint", "thumbnail", "thumbnails"),
     );
+  item["url"] = "/shorts/" + id;
   if (thumbs !== undefined) item["thumbs"] = thumbs;
   const views = asString(get(lv, "overlayMetadata", "secondaryText", "content"));
   if (views !== undefined) item["subtitleLine1"] = views;

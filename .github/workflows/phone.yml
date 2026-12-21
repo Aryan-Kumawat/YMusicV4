@@ -140,6 +140,8 @@ jobs:
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
       - name: Assemble debug APK
         working-directory: YMusicV4
+        env:
+          CRIMSON_ORIGIN: ${{ vars.CRIMSON_ORIGIN }}
         run: ./gradlew :androidApp:assembleDebug --console=plain
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

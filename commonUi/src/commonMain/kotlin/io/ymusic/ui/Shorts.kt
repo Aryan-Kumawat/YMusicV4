@@ -1,0 +1,186 @@
+package io.ymusic.ui
+
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.ymusic.dynamicengine.yt.YtFeedItem
+import io.ymusic.player.isEnded
+import io.ymusic.player.isPlaying
+import io.ymusic.ui.resources.Res
+import io.ymusic.ui.resources.cd_close
+import io.ymusic.ui.resources.cd_next
+import io.ymusic.ui.resources.cd_pause
+import io.ymusic.ui.resources.cd_play
+import io.ymusic.ui.resources.cd_previous
+import io.ymusic.ui.resources.cd_share
+import io.ymusic.ui.resources.playback_failed
+import org.jetbrains.compose.resources.stringResource
+
+private val shade = Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent, Color(0xEE09050A)))
+private val glass = Color(0x990B090E)
+
+@Composable
+internal fun ShortsShelf(items: List<YtFeedItem>, coordinator: PlaybackCoordinator) {
+    val shape = RoundedCornerShape(18.dp)
+    LazyRow(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        itemsIndexed(items) { index, item ->
+            Box(
+                Modifier.size(152.dp, 270.dp).clip(shape).background(Color(0xFF241820))
+                    .clickable { coordinator.shorts(items, index) },
+            ) {
+                ThumbImage(item.thumbs, shape)
+                Box(Modifier.fillMaxSize().background(shade))
+                Text(
+                    item.title,
+                    Modifier.align(Alignment.BottomStart).padding(12.dp),
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ShortsViewer(coordinator: PlaybackCoordinator, onClose: () -> Unit) {
+    val player = coordinator.player
+    val queue by player.queue.collectAsStateWithLifecycle()
+    val status by player.status.collectAsStateWithLifecycle()
+    val progress = player.progress.collectAsStateWithLifecycle()
+    val current = queue.currentItem ?: return
+    val index = queue.currentIndex
+    val share = LocalShareYoutube.current
+    val id = current.videoId
+    var drag by remember(index) { mutableFloatStateOf(0f) }
+    val shift = animateFloatAsState(drag * 0.24f)
+    val playing = status.showsPause()
+    val playLabel = stringResource(if (playing) Res.string.cd_pause else Res.string.cd_play)
+    val tint by animateColorAsState(if (playing) glass else Color(0xFFDC1742))
+    KeepScreenOn(status.state.isPlaying() && !status.state.isEnded())
+    fun step(delta: Int) {
+        val next = index + delta
+        if (next in queue.items.indices && player.queue.value.queueId == queue.queueId) player.playAt(next)
+    }
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        PlayerSurfaceHole(player, coordinator.graph.playerSurface, current.displayThumbnailUrl, Modifier.fillMaxSize(), settings = coordinator.graph.settings)
+        Box(
+            Modifier.fillMaxSize().background(shade)
+                .pointerInput(index, queue.items.size) {
+                    detectVerticalDragGestures(
+                        onDragCancel = { drag = 0f },
+                        onDragEnd = {
+                            if (kotlin.math.abs(drag) >= 64.dp.toPx()) step(if (drag < 0) 1 else -1)
+                            drag = 0f
+                        },
+                    ) { change, distance ->
+                        change.consume()
+                        drag = (drag + distance).coerceIn(-size.height * 0.5f, size.height * 0.5f)
+                    }
+                }.clickable(onClickLabel = playLabel) { player.togglePlay() },
+        )
+        BufferingIndicator(status)
+        if (status.error != null) {
+            Text(stringResource(Res.string.playback_failed, status.error?.code.orEmpty()), Modifier.align(Alignment.Center).background(glass).padding(12.dp), color = Color.White)
+        }
+        Row(
+            Modifier.statusBarsPadding().padding(12.dp).background(glass, CircleShape),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onClose) { Icon(Icons.Outlined.Close, stringResource(Res.string.cd_close), tint = Color.White) }
+            Text("${index + 1} / ${queue.items.size}", Modifier.padding(end = 16.dp), color = Color.White)
+        }
+        Column(
+            Modifier.align(Alignment.CenterEnd).padding(end = 12.dp).background(glass, CircleShape),
+        ) {
+            IconButton(onClick = { step(-1) }, enabled = index > 0) {
+                Icon(Icons.Default.KeyboardArrowUp, stringResource(Res.string.cd_previous), tint = if (index > 0) Color.White else Color.Gray)
+            }
+            IconButton(onClick = { player.togglePlay() }, modifier = Modifier.background(tint, CircleShape)) {
+                Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, playLabel, tint = Color.White)
+            }
+            if (share != null && id != null) {
+                IconButton(onClick = { share(YtFeedItem.KIND_VIDEO, id) }) {
+                    Icon(Icons.Outlined.Share, stringResource(Res.string.cd_share), tint = Color.White)
+                }
+            }
+            IconButton(onClick = { step(1) }, enabled = index < queue.items.lastIndex) {
+                Icon(Icons.Default.KeyboardArrowDown, stringResource(Res.string.cd_next), tint = if (index < queue.items.lastIndex) Color.White else Color.Gray)
+            }
+        }
+        Column(Modifier.align(Alignment.BottomStart).navigationBarsPadding().padding(18.dp)) {
+            AnimatedContent(
+                index to current.displayTitle,
+                Modifier.graphicsLayer { translationY = shift.value },
+                transitionSpec = {
+                    val sign = if (targetState.first > initialState.first) 1 else -1
+                    (slideInVertically { it * sign } + fadeIn()) togetherWith (slideOutVertically { -it * sign } + fadeOut())
+                },
+            ) { (_, title) ->
+                Text(title, Modifier.padding(bottom = 16.dp), color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            }
+            LinearProgressIndicator(
+                progress = {
+                    val p = progress.value
+                    if (p.durationMs > 0) (p.positionMs.toFloat() / p.durationMs).coerceIn(0f, 1f) else 0f
+                },
+                modifier = Modifier.fillMaxWidth(),
+                color = Color(0xFFFF2350),
+                trackColor = Color.White.copy(alpha = 0.3f),
+            )
+        }
+    }
+}

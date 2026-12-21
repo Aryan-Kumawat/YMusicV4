@@ -103,7 +103,9 @@ fun YtMusicScreen(
     onOpen: ((YtFeedItem) -> Unit)? = null,
     onDeeplink: ((link: String, title: String?) -> Unit)? = null,
 ) {
-    val tabs = remember(graph) { YtMusicTab.entries.filter { !graph.guest || it != YtMusicTab.Library } }
+    val tabs = remember(graph) { YtMusicTab.entries.filter {
+        (!graph.guest || it != YtMusicTab.Library) && (!graph.crimsonPhone || it != YtMusicTab.Charts)
+    } }
     var tab by rememberSaveable {
         val saved = graph.settings.flow(AppSettings.lastYtMusicTab).value
         mutableStateOf(tabs.firstOrNull { it.key == saved } ?: YtMusicTab.Home)
@@ -134,7 +136,9 @@ fun YtMusicScreen(
             leadingEdgeReserve = NavDrawerEdgeReserve,
             onLeadingEdgeSwipe = openDrawer,
         ) { current ->
-            if (current == YtMusicTab.Library && !signedIn) {
+            if (current == YtMusicTab.Library && graph.browserLibrary != null) {
+                BrowserCollection(graph.browserLibrary, onOpen, playlistsOnly = true)
+            } else if (current == YtMusicTab.Library && !signedIn) {
                 LoginPreface(onLogin)
             } else {
                 val session = remember(current, localeEpoch) {
@@ -162,6 +166,14 @@ fun YtMusicScreen(
                 FeedList(
                     session.pager,
                     coordinator,
+                    onPlayItem = if (graph.crimsonPhone) {
+                        { item ->
+                            coordinator.player.setAudioOnly(true)
+                            coordinator.playNow(item)
+                        }
+                    } else {
+                        null
+                    },
                     emptyMessage = stringResource(
                         when (current) {
                             YtMusicTab.Explore -> Res.string.ytmusic_explore_empty
@@ -257,7 +269,7 @@ fun MusicDetailScreen(
                 null
             } else {
                 { tapped ->
-                    coordinator.playAll(
+                    coordinator.playMusic(
                         videos,
                         startIndex = videos.indexOfFirst { it.id == tapped.id }.coerceAtLeast(0),
                         source = ready.queueSource(coordinator.graph.engines, session.url, videos, session.log),
@@ -270,8 +282,8 @@ fun MusicDetailScreen(
                 } else {
                     {
                         PlayAllBar(
-                            onPlayAll = { coordinator.playAll(videos, shuffle = false) },
-                            onShuffleAll = { coordinator.playAll(videos, startIndex = videos.indices.random(), shuffle = true) },
+                            onPlayAll = { coordinator.playMusic(videos, shuffle = false) },
+                            onShuffleAll = { coordinator.playMusic(videos, startIndex = videos.indices.random(), shuffle = true) },
                         )
                     }
                 }
@@ -286,7 +298,7 @@ fun MusicDetailScreen(
                             null
                         } else {
                             {
-                                coordinator.playAll(
+                                coordinator.playMusic(
                                     videos,
                                     startIndex = videos.indices.random(),
                                     shuffle = true,
