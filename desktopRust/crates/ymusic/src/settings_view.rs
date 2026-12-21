@@ -327,19 +327,19 @@ impl Palette {
     fn for_mode(dark: bool, amoled: bool) -> Self {
         let palette = if dark {
             Self {
-                surface: rgb(0x272727).into(),
-                surface_dim: rgb(0x313131).into(),
-                surface_elevated: rgb(0x292929).into(),
-                settings_card: rgb(0x333333).into(),
-                placeholder: rgb(0x454545).into(),
-                stack_near: rgb(0x454545).into(),
-                stack_far: rgb(0x3d3d3d).into(),
-                stack_tab: rgb(0x424242).into(),
-                outline: rgb(0x5c5c5c).into(),
-                divider: rgb(0x2a2a2a).into(),
-                ink: rgb(0xe2e2e2).into(),
-                ink_muted: rgb(0xc6c6c6).into(),
-                ink_secondary: rgb(0x9a9a9a).into(),
+                surface: rgb(0x0b0c10).into(),
+                surface_dim: rgb(0x171920).into(),
+                surface_elevated: rgb(0x111318).into(),
+                settings_card: rgb(0x1c1e25).into(),
+                placeholder: rgb(0x252832).into(),
+                stack_near: rgb(0x252832).into(),
+                stack_far: rgb(0x20232a).into(),
+                stack_tab: rgb(0x30333d).into(),
+                outline: rgb(0x545866).into(),
+                divider: rgb(0x282a32).into(),
+                ink: rgb(0xf4f5fa).into(),
+                ink_muted: rgb(0xc4c6d0).into(),
+                ink_secondary: rgb(0xa3a7b4).into(),
             }
         } else {
             Self {

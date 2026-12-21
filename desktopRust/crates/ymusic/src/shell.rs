@@ -1,4 +1,4 @@
-//! The app shell, laid out like the JVM desktop app: a navigation rail (72 collapsed, 280
+//! The app shell, laid out like the JVM desktop app: a navigation rail (72 collapsed, 216
 //! expanded) from 750 wide, a modal drawer below that; a top bar per section (title, Discover's
 //! icon tabs, search); pushed layers (search, results, detail pages) that bring their own back bar;
 //! and the mini player along the bottom.
@@ -8,12 +8,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::Sizable;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme, Icon, StyledExt, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ym_i18n::{Str, t, tf};
 
-use crate::a11y::{DragRow, FocusList, focusable};
+use crate::a11y::{DragRow, FocusList};
 use crate::account::{AccountController, Accounts};
 use crate::account_view::AccountView;
 use crate::action_icon::{HIT, action_icon, auto_mirrored};
@@ -56,11 +58,10 @@ const DRAWER_ICON: f32 = 24.;
 const RAIL_ICON_START: f32 = RAIL_COLLAPSED / 2. - DRAWER_ICON / 2.;
 /// Outside the rail's width (the JVM app's `VerticalDivider`), or it pulls the collapsed icons off the toggle's line.
 const RAIL_DIVIDER: f32 = 1.;
-const RAIL_EXPANDED: f32 = 280.;
+pub(crate) const RAIL_EXPANDED: f32 = 216.;
 /// The rail's logo, larger than the JVM rail's 24 so the mark reads at a glance.
-const RAIL_LOGO: f32 = 32.;
+const RAIL_LOGO: f32 = 24.;
 const DRAWER_WIDTH: f32 = 300.;
-const WEBSITE: &str = "https://ymusic.io";
 /// The bars' and the rail's buttons, as arrow stops.
 const CHROME_RAIL_TOGGLE: usize = 0;
 const CHROME_BACK: usize = 1;
@@ -75,6 +76,7 @@ const CHROME_SEARCH: usize = 5;
 pub struct ScrollHost {
     active: RefCell<Option<ScrollHandle>>,
     lifted: Cell<bool>,
+    pub(crate) rail: Cell<f32>,
 }
 
 impl Global for ScrollHost {}
@@ -131,13 +133,8 @@ const SHADOW_REACH: f32 = 12.;
 const BAR_PAD_TOP: f32 = 2.;
 const BAR_PAD_BOTTOM: f32 = 3.;
 
-/// Shared with the JVM app: the section and Discover tab a restart resumes, by their keys.
-const LAST_SECTION_KEY: &str = "nav.lastSection";
-const LAST_DISCOVER_TAB_KEY: &str = "discover.lastTab";
 /// Shared with the JVM app: the rail's state as the user last toggled it, `true` = expanded; absent = never toggled.
 const RAIL_EXPANDED_KEY: &str = "nav.railExpanded";
-/// The sections a restart resumes; any other resumes the last of these (the JVM `ResumableSections`).
-const RESUMABLE_SECTIONS: [Section; 4] = [Section::Discover, Section::Library, Section::YtMusic, Section::Ymix];
 /// Shared with the JVM app: the YT Music tab a restart resumes, by [MusicTab::key].
 const LAST_YTMUSIC_TAB_KEY: &str = "ytmusic.lastTab";
 const SEEK_STEP_MS: i64 = 10_000;
@@ -160,10 +157,9 @@ enum Section {
 }
 
 impl Section {
-    const GROUPS: [&'static [Section]; 3] = [
+    const GROUPS: [&'static [Section]; 2] = [
         &[Section::Discover, Section::YtMusic, Section::Library, Section::Ymix],
         &[Section::PlayAgain, Section::Downloads, Section::Settings],
-        &[Section::Telegram, Section::Feedback],
     ];
 
     const ALL: [Section; 9] = [
@@ -198,32 +194,13 @@ impl Section {
         Self::ALL.iter().position(|section| *section == self).unwrap_or(0) as i32 + 1
     }
 
-    /// Fixed and shared with the JVM app's AppSection.key: never renamed.
-    fn key(self) -> &'static str {
-        match self {
-            Section::Discover => "discover",
-            Section::YtMusic => "ytmusic",
-            Section::Library => "library",
-            Section::PlayAgain => "play_again",
-            Section::Downloads => "downloads",
-            Section::Settings => "settings",
-            Section::Telegram => "telegram",
-            Section::Feedback => "feedback",
-            Section::Ymix => "ymix",
-        }
-    }
-
-    fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|section| section.key() == key)
-    }
-
     fn label(self) -> &'static str {
         t(match self {
             Section::Discover => Str::SectionDiscover,
             Section::YtMusic => Str::SectionYtMusic,
             Section::Library => Str::SectionLibrary,
             Section::PlayAgain => Str::SectionPlayAgain,
-            Section::Downloads => Str::SectionDownloads,
+            Section::Downloads => Str::SettingsSectionDownloads,
             Section::Settings => Str::SectionSettings,
             Section::Telegram => Str::SectionTelegram,
             Section::Feedback => Str::SectionFeedback,
@@ -233,7 +210,7 @@ impl Section {
 
     fn icon(self) -> Icon {
         match self {
-            Section::Discover => Icon::new(MaterialIcon::OndemandVideoOutlined),
+            Section::Discover => Icon::new(MaterialIcon::HomeOutlined),
             Section::YtMusic => Icon::new(MaterialIcon::PlayCircleOutline),
             Section::Library => Icon::new(MaterialIcon::LibraryMusicOutlined),
             Section::PlayAgain => Icon::new(MaterialIcon::HistoryOutlined),
@@ -252,13 +229,11 @@ enum MusicTab {
     Home,
     Explore,
     NewReleases,
-    Charts,
     Library,
 }
 
 impl MusicTab {
-    const ALL: [MusicTab; 5] =
-        [MusicTab::Home, MusicTab::Explore, MusicTab::NewReleases, MusicTab::Charts, MusicTab::Library];
+    const ALL: [MusicTab; 4] = [MusicTab::Home, MusicTab::Explore, MusicTab::NewReleases, MusicTab::Library];
 
     /// Fixed and shared with the JVM app's YtMusicTab.key: never renamed.
     fn key(self) -> &'static str {
@@ -266,7 +241,6 @@ impl MusicTab {
             MusicTab::Home => "home",
             MusicTab::Explore => "explore",
             MusicTab::NewReleases => "new_releases",
-            MusicTab::Charts => "charts",
             MusicTab::Library => "library",
         }
     }
@@ -285,7 +259,6 @@ impl MusicTab {
             MusicTab::Home => Str::YtmusicTabHome,
             MusicTab::Explore => Str::YtmusicTabExplore,
             MusicTab::NewReleases => Str::YtmusicTabNewReleases,
-            MusicTab::Charts => Str::YtmusicTabCharts,
             MusicTab::Library => Str::YtmusicTabLibrary,
         })
     }
@@ -295,7 +268,6 @@ impl MusicTab {
             MusicTab::Home => FeedSource::MusicHome,
             MusicTab::Explore => FeedSource::MusicExplore,
             MusicTab::NewReleases => FeedSource::MusicNewReleases,
-            MusicTab::Charts => FeedSource::MusicCharts,
             MusicTab::Library => FeedSource::MusicLibrary,
         }
     }
@@ -304,7 +276,7 @@ impl MusicTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum DiscoverTab {
     Home,
-    Trending,
+    Subscriptions,
     Recommended,
     TopTracks,
     Account,
@@ -313,24 +285,26 @@ enum DiscoverTab {
 impl DiscoverTab {
     const ALL: [DiscoverTab; 5] = [
         DiscoverTab::Home,
-        DiscoverTab::Trending,
+        DiscoverTab::Subscriptions,
         DiscoverTab::Recommended,
         DiscoverTab::TopTracks,
         DiscoverTab::Account,
     ];
 
-    /// A guest has no account and keeps no YouTube play history: no Account, no Top tracks.
+    /// Guest mode has neither account feeds nor play history.
     fn listed(guest: bool) -> Vec<DiscoverTab> {
         Self::ALL
             .into_iter()
-            .filter(|tab| !guest || !matches!(tab, DiscoverTab::Account | DiscoverTab::TopTracks))
+            .filter(|tab| {
+                !guest || !matches!(tab, DiscoverTab::Subscriptions | DiscoverTab::Account | DiscoverTab::TopTracks)
+            })
             .collect()
     }
 
     fn id(self) -> i32 {
         match self {
             DiscoverTab::Home => 1,
-            DiscoverTab::Trending => 2,
+            DiscoverTab::Subscriptions => 2,
             DiscoverTab::Recommended => 3,
             DiscoverTab::TopTracks => 4,
             DiscoverTab::Account => 5,
@@ -340,42 +314,27 @@ impl DiscoverTab {
     fn icon(self) -> Icon {
         match self {
             DiscoverTab::Home => Icon::new(MaterialIcon::HomeOutlined),
-            DiscoverTab::Trending => Icon::new(MaterialIcon::MusicNoteOutlined),
+            DiscoverTab::Subscriptions => Icon::new(MaterialIcon::SubscriptionsOutlined),
             DiscoverTab::Recommended => Icon::new(MaterialIcon::StarBorder),
             DiscoverTab::TopTracks => auto_mirrored(MaterialIcon::TrendingUpOutlined),
             DiscoverTab::Account => Icon::new(MaterialIcon::PersonOutlined),
         }
     }
 
-    /// Fixed and shared with the JVM app's DiscoverTab.key: never renamed.
-    fn key(self) -> &'static str {
-        match self {
-            DiscoverTab::Home => "home",
-            DiscoverTab::Trending => "music",
-            DiscoverTab::Recommended => "recommended",
-            DiscoverTab::TopTracks => "top_tracks",
-            DiscoverTab::Account => "account",
-        }
-    }
-
-    fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|tab| tab.key() == key)
-    }
-
     fn label(self) -> &'static str {
         t(match self {
             DiscoverTab::Home => Str::TabHome,
-            DiscoverTab::Trending => Str::TabMusic,
+            DiscoverTab::Subscriptions => Str::AccountSubscriptions,
             DiscoverTab::Recommended => Str::TabRecommended,
             DiscoverTab::TopTracks => Str::TabTopTracks,
-            DiscoverTab::Account => Str::TabAccountLibrary,
+            DiscoverTab::Account => Str::YmixYourAccount,
         })
     }
 
     fn source(self) -> FeedSource {
         match self {
             DiscoverTab::Home => FeedSource::Home,
-            DiscoverTab::Trending => FeedSource::Trending,
+            DiscoverTab::Subscriptions => FeedSource::Subscriptions,
             DiscoverTab::Recommended => FeedSource::Recommended,
             DiscoverTab::TopTracks => FeedSource::TopTracks,
             DiscoverTab::Account => FeedSource::Account,
@@ -473,6 +432,8 @@ pub struct Shell {
     mini_player: Entity<MiniPlayer>,
     now_playing: Entity<NowPlaying>,
     now_playing_open: bool,
+    pending_float: bool,
+    floating_player: Option<WindowHandle<gpui_kit::base::Root>>,
     /// Now Playing as last drawn, and what held focus when it opened, which gets it back on close.
     now_playing_shown: bool,
     now_playing_opener: Option<WeakFocusHandle>,
@@ -555,11 +516,35 @@ impl Shell {
         });
         let now_playing_events = cx.subscribe(&now_playing, |shell, _, event: &NowPlayingEvent, cx| {
             match event {
-                NowPlayingEvent::Close => shell.now_playing_open = false,
+                NowPlayingEvent::Close => {
+                    if shell.floating_player.is_some() {
+                        shell.restore_player(cx);
+                    } else {
+                        shell.now_playing_open = false;
+                    }
+                }
+                NowPlayingEvent::Home => {
+                    shell.stacks.entry(Section::Discover).or_default().pushed.clear();
+                    shell.set_discover_tab(DiscoverTab::Home, cx);
+                    shell.select_section(Section::Discover, cx);
+                }
+                NowPlayingEvent::Menu => {
+                    shell.drawer_open = !shell.drawer_open;
+                    cx.notify();
+                }
+                NowPlayingEvent::FloatVideo => shell.pending_float = true,
+                NowPlayingEvent::Search => {
+                    shell.now_playing_open = false;
+                    shell.pending_search = true;
+                }
                 NowPlayingEvent::Download(target) => shell.pending_download = Some(target.clone()),
                 NowPlayingEvent::OpenSpeedPitch => shell.pending_sound = Some(SoundDialog::SpeedPitch),
                 NowPlayingEvent::OpenEqualizer => shell.pending_sound = Some(SoundDialog::Equalizer),
                 NowPlayingEvent::Details(video_id) => shell.pending_details = Some(video_id.clone()),
+                NowPlayingEvent::DiscussionChannel(event) => {
+                    shell.now_playing_open = false;
+                    shell.push(event.source.clone(), event.title.clone(), cx);
+                }
                 NowPlayingEvent::OpenChannel { url, title } => {
                     let source = FeedSource::from_link(url).unwrap_or_else(|| FeedSource::Channel(url.clone()));
                     shell.push(source, Some(SharedString::from(title.clone())), cx);
@@ -647,28 +632,15 @@ impl Shell {
         });
         let visibility = cx.observe_window_visibility(window, |shell, visibility, window, cx| {
             let hidden = !visibility.is_visible() && crate::video_layer::window_out_of_sight(window);
-            shell.playback.update(cx, |playback, cx| playback.set_window_hidden(hidden, cx));
+            if shell.floating_player.is_none() {
+                shell.playback.update(cx, |playback, cx| playback.set_window_hidden(hidden, cx));
+            }
             shell.window_hidden = hidden;
             shell.sync_ymix_started(cx);
         });
         let (settings, guest) = (cx.global::<AppGraph>().settings.clone(), cx.global::<AppGraph>().guest);
-        let section = settings
-            .get_raw(LAST_SECTION_KEY)
-            .ok()
-            .flatten()
-            .as_deref()
-            .and_then(Section::from_key)
-            .filter(|section| RESUMABLE_SECTIONS.contains(section))
-            .unwrap_or(Section::Discover);
-        let discover_tab = settings
-            .get_raw(LAST_DISCOVER_TAB_KEY)
-            .ok()
-            .flatten()
-            .as_deref()
-            .and_then(DiscoverTab::from_key)
-            .filter(|tab| DiscoverTab::listed(guest).contains(tab))
-            // Trending music on a fresh install: Home stays empty until YouTube has watch history.
-            .unwrap_or(DiscoverTab::Trending);
+        let section = Section::Discover;
+        let discover_tab = DiscoverTab::Home;
         let music_tab = settings
             .get_raw(LAST_YTMUSIC_TAB_KEY)
             .ok()
@@ -688,6 +660,8 @@ impl Shell {
             mini_player,
             now_playing,
             now_playing_open: false,
+            pending_float: false,
+            floating_player: None,
             now_playing_shown: false,
             now_playing_opener: None,
             shown_page: (0, 0, 0, ""),
@@ -763,6 +737,63 @@ impl Shell {
 
     /// The close button: with music queued and a tray icon up the window goes to the tray, else the
     /// app quits. True when the window may close.
+    fn restore_player(&mut self, cx: &mut Context<Self>) {
+        if let Some(player) = self.floating_player.take() {
+            self.now_playing.update(cx, |view, cx| {
+                view.hide_video();
+                view.floating = false;
+                cx.notify();
+            });
+            cx.defer(move |cx| {
+                player.update(cx, |_, window, _| window.remove_window()).ok();
+            });
+            self.now_playing_open = true;
+            cx.notify();
+        }
+    }
+
+    fn float_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !cfg!(target_os = "windows") || self.floating_player.is_some() || window.is_fullscreen() {
+            return;
+        }
+        let player = self.now_playing.clone();
+        let shell = cx.entity().downgrade();
+        let bounds = window.bounds();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: bounds.origin + point((bounds.size.width - px(444.)).max(px(16.)), px(80.)),
+                size: size(px(420.), px(270.)),
+            })),
+            titlebar: Some(TitlebarOptions {
+                title: Some("YMusic · Picture-in-picture".into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            ..Default::default()
+        };
+        match cx.open_window(options, |window, cx| {
+            #[cfg(target_os = "windows")]
+            crate::desktop::set_always_on_top(window, true);
+            window.on_window_should_close(cx, move |_, cx| {
+                shell.update(cx, |shell, cx| shell.restore_player(cx)).ok();
+                false
+            });
+            let view = cx.new(|_| FloatingPlayer { player });
+            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx).bg(transparent_black()))
+        }) {
+            Ok(handle) => {
+                self.now_playing.update(cx, |view, cx| {
+                    view.hide_video();
+                    view.floating = true;
+                    cx.notify();
+                });
+                self.floating_player = Some(handle);
+                self.now_playing_open = false;
+            }
+            Err(error) => cx.global::<AppGraph>().log.warn("Could not open the floating player", Some(error.as_ref())),
+        }
+    }
+
     pub(crate) fn close_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // Without a tray icon a hidden window could never come back.
         let tray_up = self.tray.as_ref().is_some_and(|tray| tray.available());
@@ -1096,7 +1127,6 @@ impl Shell {
                 self.now_playing_open = true;
                 self.play_link(url.to_owned(), cx);
             }
-            _ if route == "trending" => self.discover_tab = DiscoverTab::Trending,
             Some(("details", video_id)) => self.pending_details = Some(video_id.to_owned()),
             Some(("addtoplaylist", video_id)) => {
                 let video_id = video_id.to_owned();
@@ -1218,7 +1248,10 @@ impl Shell {
         let view = cx.new(|cx| DownloadsView::new(service, cx));
         let play = cx.subscribe(&view, |shell, _, event: &PlayLocal, cx| {
             let (items, index, shuffle) = (event.items.clone(), event.index, event.shuffle);
-            shell.playback.update(cx, |playback, cx| playback.play_queue(items, index, shuffle, cx));
+            shell.playback.update(cx, |playback, cx| {
+                playback.prefer_video = false;
+                playback.play_queue(items, index, shuffle, cx);
+            });
         });
         let reveal = cx.subscribe(&view, |shell, _, event: &RevealInLibrary, cx| {
             shell.stacks.entry(Section::Library).or_default().pushed.clear();
@@ -1260,7 +1293,10 @@ impl Shell {
         let view = cx.new(|cx| LibraryView::new(store, cx));
         let play = cx.subscribe(&view, |shell, _, event: &PlayLocal, cx| {
             let (items, index, shuffle) = (event.items.clone(), event.index, event.shuffle);
-            shell.playback.update(cx, |playback, cx| playback.play_queue(items, index, shuffle, cx));
+            shell.playback.update(cx, |playback, cx| {
+                playback.prefer_video = false;
+                playback.play_queue(items, index, shuffle, cx);
+            });
         });
         let queue = cx.subscribe(&view, |shell, _, event: &QueueLocal, cx| {
             let (items, next) = (event.items.clone(), event.next);
@@ -1491,7 +1527,14 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             if let Some(Ok(Some(ym_engine::yt::YtLinkTarget::Video { item, .. }))) = resolve.await {
                 this.update(cx, |shell, cx| {
-                    shell.playback.update(cx, |playback, cx| playback.play_feed(*item, None, cx))
+                    let watching = shell.now_playing_open;
+                    shell.playback.update(cx, |playback, cx| {
+                        playback.prefer_video = watching;
+                        playback.play_feed(*item, None, cx);
+                        if watching && let Ok(quality) = std::env::var("YMUSIC_DEV_QUALITY") {
+                            playback.set_quality(quality, cx);
+                        }
+                    })
                 })
                 .ok();
             }
@@ -1513,10 +1556,18 @@ impl Shell {
             shell.pending_search = true;
             cx.notify();
         });
-        let play = cx.subscribe(&view, |shell, _, event: &Play, cx| {
+        let play = cx.subscribe(&view, |shell, view, event: &Play, cx| {
             let (item, queue, shuffle) = (event.item.clone(), event.queue.clone(), event.shuffle);
             let (playlist, playlist_total) = (event.playlist.clone(), event.playlist_total);
+            let watch = shell.section == Section::Discover && !view.read(cx).is_music_page() && item.kind == "video";
+            shell.now_playing.update(cx, |view, cx| {
+                view.short_ids =
+                    if event.shorts { queue.iter().flatten().map(|i| i.id.clone()).collect() } else { Vec::new() };
+                cx.notify();
+            });
+            shell.now_playing_open = watch || shell.section == Section::YtMusic || view.read(cx).is_music_page();
             shell.playback.update(cx, |playback, cx| {
+                playback.prefer_video = watch;
                 // The JVM playAll sets the shuffle mode before the queue starts.
                 if shuffle {
                     playback.set_shuffle(true, cx);
@@ -1683,12 +1734,26 @@ impl Shell {
         });
         for (source, root) in &self.roots {
             if !matches!(source, FeedSource::Account | FeedSource::MusicLibrary) {
-                root.update(cx, |root, cx| root.reload(cx));
+                root.update(cx, |root, cx| root.reload_identity(signed_in, cx));
+            }
+        }
+        for stack in self.stacks.values() {
+            for layer in &stack.pushed {
+                match layer {
+                    Layer::Feed { view, .. } => view.update(cx, |feed, cx| feed.reload_identity(signed_in, cx)),
+                    Layer::Search(view) => {
+                        if let Some(feed) = view.read(cx).results().cloned() {
+                            feed.update(cx, |feed, cx| feed.reload_identity(signed_in, cx));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         if signed_in && let Some(downloads) = &self.downloads {
             downloads.update(cx, |downloads, _| downloads.signed_in());
         }
+        cx.notify();
     }
 
     /// The section's own search: YouTube on Discover, YouTube Music on YT Music, local files on Library.
@@ -1787,7 +1852,10 @@ impl Shell {
         });
         let play = cx.subscribe(&view, |shell, _, event: &PlayLocal, cx| {
             let (items, index, shuffle) = (event.items.clone(), event.index, event.shuffle);
-            shell.playback.update(cx, |playback, cx| playback.play_queue(items, index, shuffle, cx));
+            shell.playback.update(cx, |playback, cx| {
+                playback.prefer_video = false;
+                playback.play_queue(items, index, shuffle, cx);
+            });
         });
         let queue = cx.subscribe(&view, |shell, _, event: &QueueLocal, cx| {
             let (items, next) = (event.items.clone(), event.next);
@@ -1842,14 +1910,14 @@ impl Shell {
         self.now_playing_open = false;
         self.drawer_open = false;
         let previous = self.section;
+        if section == Section::YtMusic {
+            self.playback.update(cx, |playback, _| playback.prefer_video = false);
+        }
         self.section = section;
         if section == Section::PlayAgain
             && let Some(view) = &self.play_again
         {
             view.update(cx, |view, cx| view.refresh(cx));
-        }
-        if RESUMABLE_SECTIONS.contains(&section) {
-            persist_setting(cx, LAST_SECTION_KEY, section.key().to_owned());
         }
         if previous != section {
             self.rebuild_local_discover(cx);
@@ -1992,7 +2060,13 @@ impl Shell {
         match self.section {
             Section::Discover if self.discover_tab == DiscoverTab::Account => page(self.account_view(cx), window),
             Section::Discover => page(self.root(self.discover_tab.source(), cx), window),
-            Section::YtMusic if self.music_tab == MusicTab::Library => page(self.music_library_view(cx), window),
+            Section::YtMusic if self.music_tab == MusicTab::Library => {
+                if crate::account::AccountController::global(cx).read(cx).signed_in {
+                    page(self.music_library_view(cx), window)
+                } else {
+                    page(self.library_view(cx), window)
+                }
+            }
             Section::YtMusic => page(self.root(self.music_tab.source(), cx), window),
             Section::Library => page(self.library_view(cx), window),
             Section::PlayAgain => page(self.play_again_view(cx), window),
@@ -2039,7 +2113,7 @@ impl Shell {
             Some(Layer::Feed { view, title }) => {
                 let view = view.clone();
                 // A channel's name arrives with its page header.
-                let title = if view.read(cx).is_playlist_page() {
+                let title = if view.read(cx).is_playlist_page() && !view.read(cx).is_music_page() {
                     t(Str::DetailPlaylist).into()
                 } else if title.is_empty() {
                     view.read(cx).title().unwrap_or_default()
@@ -2064,7 +2138,7 @@ impl Shell {
         let downloads_selecting =
             self.section == Section::Downloads && self.downloads.as_ref().is_some_and(|view| view.read(cx).selecting());
         let tab_row = match self.section {
-            Section::Discover if !wide => Some(self.discover_tabs(false, cx)),
+            Section::Discover if !wide => Some(self.discover_tabs(false, false, cx)),
             Section::YtMusic => Some(self.music_tabs(cx)),
             _ => None,
         };
@@ -2072,7 +2146,14 @@ impl Shell {
         let shadow = (self.section != Section::Library && !downloads_selecting).then(|| bar_shadow(cx)).flatten();
         v_flex()
             .size_full()
-            .when(!downloads_selecting, |main| main.child(self.root_bar(rail_mode, wide, cx)))
+            .when(!downloads_selecting, |main| {
+                main.child(self.root_bar(
+                    rail_mode,
+                    wide,
+                    f32::from(window.viewport_size().width) - cx.global::<ScrollHost>().rail.get() >= 1000.,
+                    cx,
+                ))
+            })
             .children(tab_row)
             .child(div().flex_1().min_h_0().relative().child(content).children(shadow))
             .into_any_element()
@@ -2133,12 +2214,121 @@ impl Shell {
     }
 
     /// Hamburger (drawer mode), the section title, Discover's inline tabs when wide, search.
-    fn root_bar(&self, rail_mode: bool, wide: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn root_bar(&self, rail_mode: bool, wide: bool, labelled: bool, cx: &mut Context<Self>) -> AnyElement {
         let discover = self.section == Section::Discover;
         let title = if discover { self.discover_tab.label() } else { self.section.label() };
         let searchable = matches!(self.section, Section::Discover | Section::YtMusic | Section::Library);
-        // The title slot keeps the widest tab label's room, so the inline tabs never shift.
-        let reserve = DiscoverTab::ALL.iter().map(|tab| tab.label().chars().count()).max().unwrap_or(0) as f32 * 9.5;
+        if self.section == Section::YtMusic {
+            return h_flex()
+                .w_full()
+                .px_4()
+                .gap_3()
+                .h(px(64.))
+                .items_center()
+                .flex_shrink_0()
+                .when(!rail_mode, |bar| {
+                    bar.child(action_icon("music-menu", MaterialIcon::Menu, t(Str::CdMenu)).on_click(cx.listener(
+                        |shell, _, _, cx| {
+                            shell.drawer_open = true;
+                            cx.notify();
+                        },
+                    )))
+                })
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .size(px(32.))
+                                .rounded_full()
+                                .bg(rgb(0xff1747))
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(MaterialIcon::PlayArrow).with_size(px(21.)).text_color(white())),
+                        )
+                        .child(div().text_xl().font_bold().child("Music")),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("music-query")
+                        .rounded_full()
+                        .icon(MaterialIcon::Search)
+                        .when(rail_mode, |button| {
+                            button.label("Search songs, artists, albums").w(px(if labelled { 380. } else { 260. }))
+                        })
+                        .on_click(cx.listener(|shell, _, window, cx| shell.section_search(window, cx))),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("music-playlists")
+                        .rounded_full()
+                        .icon(MaterialIcon::QueueMusicOutlined)
+                        .when(rail_mode, |button| button.label("My playlists"))
+                        .tooltip("My playlists")
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            shell.stacks.entry(Section::Library).or_default().pushed.clear();
+                            shell.select_section(Section::Library, cx);
+                            shell.library_view(cx).update(cx, |library, cx| library.select_tab_index(1, cx));
+                        })),
+                )
+                .into_any_element();
+        }
+        if discover && wide {
+            let search = Button::new("home-search")
+                .icon(MaterialIcon::Search)
+                .rounded_full()
+                .label(t(Str::CdSearch))
+                .on_click(cx.listener(|shell, _, window, cx| shell.section_search(window, cx)));
+            return h_flex()
+                .w_full()
+                .h(px(70.))
+                .flex_shrink_0()
+                .px_5()
+                .gap_3()
+                .when(!rail_mode, |bar| {
+                    bar.child(self.chrome_focus.button(
+                        CHROME_DRAWER,
+                        action_icon("home-menu", MaterialIcon::Menu, t(Str::CdMenu)).on_click(cx.listener(
+                            |shell, _, _, cx| {
+                                shell.drawer_open = true;
+                                cx.notify();
+                            },
+                        )),
+                        cx,
+                    ))
+                })
+                .when(cx.global::<ScrollHost>().rail.get() < 110., |bar| {
+                    bar.child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(34.))
+                                    .h(px(25.))
+                                    .rounded(px(8.))
+                                    .bg(rgb(0xe11c38))
+                                    .child(Icon::new(MaterialIcon::PlayArrow).text_color(white()).size(px(21.))),
+                            )
+                            .child(
+                                crate::a11y::heading("page-title", 1, t(Str::AppName)).text_lg().font_bold().truncate(),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .justify_center()
+                        .child(self.chrome_focus.button(CHROME_SEARCH, search, cx).w_full().max_w(px(500.))),
+                )
+                .child(self.discover_tabs(true, labelled, cx))
+                .into_any_element();
+        }
         top_bar(cx)
             .when(!rail_mode, |bar| {
                 bar.child(self.chrome_focus.button(
@@ -2153,24 +2343,18 @@ impl Shell {
                 ))
             })
             .when(rail_mode, |bar| bar.child(div().w(px(8.))))
-            .child(
-                crate::a11y::heading("page-title", 1, title)
-                    .text_lg()
-                    .font_semibold()
-                    .truncate()
-                    .when(discover && wide, |slot| slot.min_w(px(reserve)))
-                    .when(!(discover && wide), |slot| slot.flex_1().min_w_0()),
-            )
-            .when(discover && wide, |bar| {
-                // Over the bar's padding, so the underline sits on the bar's bottom edge.
-                let slot = div().pl_4().flex_1().flex().self_stretch().mt(px(-BAR_PAD_TOP)).mb(px(-BAR_PAD_BOTTOM));
-                bar.child(slot.child(self.discover_tabs(true, cx)))
-            })
+            .child(crate::a11y::heading("page-title", 1, title).text_lg().font_semibold().truncate().flex_1().min_w_0())
             .when(searchable, |bar| {
                 bar.child(
                     self.chrome_focus.button(
                         CHROME_SEARCH,
-                        action_icon("open-search", MaterialIcon::Search, t(Str::CdSearch))
+                        Button::new("open-search")
+                            .icon(MaterialIcon::Search)
+                            .accessibility_label(t(Str::CdSearch))
+                            .rounded_full()
+                            .when(wide, |button| {
+                                button.w(px(if labelled { 270. } else { 180. })).label(t(Str::CdSearch))
+                            })
                             .on_click(cx.listener(|shell, _, window, cx| shell.section_search(window, cx))),
                         cx,
                     ),
@@ -2179,12 +2363,19 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Discover's icon tabs: inline in the bar (88 each at most) or a full-width row under it.
-    fn discover_tabs(&self, inline: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// Discover tabs use icons when space is tight and labels on a wide desktop.
+    fn discover_tabs(&self, inline: bool, labels: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let mut row = h_flex().id("discover-tabs").role(Role::TabList).aria_label(t(Str::SectionDiscover));
         row = if inline {
-            row.items_stretch()
+            row.items_center()
+                .gap_1()
+                .min_w_0()
+                .p_1()
+                .rounded_full()
+                .border_1()
+                .border_color(theme.foreground.opacity(0.14))
+                .bg(theme.foreground.opacity(0.055))
         } else {
             row.w_full().bg(chrome_tone(cx)).border_b_1().border_color(theme.border)
         };
@@ -2196,40 +2387,60 @@ impl Shell {
                 .role(Role::Tab)
                 .aria_label(tab.label())
                 .aria_selected(selected)
-                .map(|cell| if inline { cell.rounded_t(px(10.)) } else { cell.h(px(44.)).rounded(px(10.)) })
+                .rounded_full()
+                .h(px(if inline { 36. } else { 44. }))
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_center()
                 .relative()
                 .cursor_pointer()
-                .hover(|style| style.bg(theme.primary.opacity(HOVER_ALPHA)))
-                .child(tab.icon().size(px(24.)).text_color(if selected {
-                    theme.primary
-                } else {
-                    theme.muted_foreground
-                }))
-                .when(selected, |cell| {
-                    cell.child(div().absolute().bottom_0().left_2().right_2().h(px(2.)).bg(theme.primary))
+                .when(!selected, |cell| cell.hover(|style| style.bg(theme.primary.opacity(HOVER_ALPHA))))
+                .when(selected, |cell| cell.bg(rgb(0xcb1836)))
+                .text_color(if selected { white() } else { theme.foreground })
+                .when(labels && tab != DiscoverTab::Account, |cell| {
+                    cell.px_3().child(div().truncate().text_sm().font_semibold().child(tab.label()))
+                })
+                .when(!labels || tab == DiscoverTab::Account, |cell| {
+                    let accounts = AccountController::global(cx);
+                    let avatar = accounts
+                        .read(cx)
+                        .account
+                        .as_ref()
+                        .filter(|_| tab == DiscoverTab::Account)
+                        .and_then(|account| crate::youtube_thumbnails::thumb_request_sources(&account.thumbs));
+                    if let Some(request) = avatar {
+                        cell.w(px(36.)).child(
+                            ym_image_loader::async_image::async_image_of(Some(request))
+                                .size(px(30.))
+                                .rounded_full()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                    } else {
+                        cell.w(px(36.)).child(tab.icon().size(px(21.)))
+                    }
                 })
                 .on_click(cx.listener(move |shell, _, _, cx| shell.set_discover_tab(tab, cx)));
             let cell = self.tab_focus.item(index, cell, cx);
-            row = row.child(if inline { cell.w(px(88.)) } else { cell.flex_1() });
+            row = row.child(if inline && !labels {
+                cell.w(px(48.))
+            } else if labels {
+                cell
+            } else {
+                cell.flex_1()
+            });
         }
         self.tab_focus.container(row, 0..tabs.len(), cx).into_any_element()
     }
 
     /// YT Music's text tabs with a sliding underline, pinned under the section bar.
     fn music_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
         let tabs = MusicTab::listed(self.guest);
         let selected = tabs.iter().position(|tab| *tab == self.music_tab).unwrap_or(0);
         let shell = cx.entity().downgrade();
         div()
             .w_full()
             .px_3()
-            .bg(chrome_tone(cx))
-            .border_b_1()
-            .border_color(theme.border)
             .child(tab_row(
                 "music-tabs",
                 tabs.iter().map(|tab| SharedString::from(tab.label())).collect(),
@@ -2303,16 +2514,23 @@ impl Shell {
             .cursor_pointer()
             .relative()
             .when(selected, |entry| entry.bg(container.ground))
+            .when(selected && section == Section::Discover, |entry| entry.bg(rgb(0xc51934)))
             .hover(move |style| style.bg(if selected { container.ground.blend(hover) } else { hover }))
             .on_click(cx.listener(move |shell, _, _, cx| shell.select_section(section, cx)));
         let position =
             Section::groups(self.guest, Self::show_ymix(cx)).iter().flatten().position(|entry| *entry == section);
         let entry = self.nav_focus.item(position.unwrap_or(0), entry, cx);
-        let tint = if selected { container.ink } else { theme.foreground };
+        let tint = if selected && section == Section::Discover {
+            white()
+        } else if selected {
+            container.ink
+        } else {
+            theme.foreground
+        };
         if !labelled {
             return entry
                 .size(px(48.))
-                .rounded(px(8.))
+                .rounded(px(16.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2320,6 +2538,7 @@ impl Shell {
                 .into_any_element();
         }
         entry
+            .rounded(px(12.))
             .w_full()
             .child(
                 h_flex()
@@ -2400,16 +2619,6 @@ impl Shell {
             .child(toggle)
             .when(expanded, |header| header.pr_4().child(self.brand(RAIL_LOGO, cx)))
             .into_any_element();
-        let website = expanded.then(|| {
-            focusable(div().id("website").role(Role::Link).aria_label("ymusic.io"), cx)
-                .ml(px(RAIL_ICON_START - 4.))
-                .p_1()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .cursor_pointer()
-                .child("ymusic.io")
-                .on_click(|_, _, cx| cx.open_url(WEBSITE))
-        });
         let check_update = expanded
             .then(|| crate::app_update::check_link("rail-check-update", cx))
             .flatten()
@@ -2429,8 +2638,7 @@ impl Shell {
                     .when(!expanded, |list| list.px_2())
                     .py_1()
                     .child(self.section_groups(expanded, RAIL_ICON_START, cx))
-                    .children(check_update)
-                    .children(website),
+                    .children(check_update),
             );
         div()
             .id("rail")
@@ -2440,6 +2648,7 @@ impl Shell {
             .flex_shrink_0()
             .overflow_hidden()
             .bg(chrome_tone(cx))
+            .when(self.section == Section::Discover && theme.mode.is_dark(), |rail| rail.bg(black().opacity(0.44)))
             .border_r(px(RAIL_DIVIDER))
             .border_color(theme.border)
             .child(contents)
@@ -2518,13 +2727,17 @@ impl Shell {
 
     fn set_music_tab(&mut self, tab: MusicTab, cx: &mut Context<Self>) {
         self.music_tab = tab;
+        if tab == MusicTab::Home
+            && let Some(view) = self.roots.get(&FeedSource::MusicHome)
+        {
+            view.update(cx, |feed, cx| feed.reload(cx));
+        }
         persist_setting(cx, LAST_YTMUSIC_TAB_KEY, tab.key().to_owned());
     }
 
     /// Recommended and Top tracks are built from local play, so they rebuild on every visit.
     fn set_discover_tab(&mut self, tab: DiscoverTab, cx: &mut Context<Self>) {
         self.discover_tab = tab;
-        persist_setting(cx, LAST_DISCOVER_TAB_KEY, tab.key().to_owned());
         self.rebuild_local_discover(cx);
         cx.notify();
     }
@@ -2581,10 +2794,12 @@ impl Shell {
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.is_fullscreen() {
             window.toggle_fullscreen();
-        } else if self.now_playing_open {
-            self.now_playing_open = false;
         } else if self.drawer_open {
             self.drawer_open = false;
+        } else if self.now_playing_open {
+            if !self.now_playing.update(cx, |view, cx| view.leave_theatre(cx)) {
+                self.now_playing_open = false;
+            }
         } else if self.section == Section::Downloads
             && let Some(view) = self.downloads.clone().filter(|view| view.read(cx).selecting())
         {
@@ -2610,9 +2825,64 @@ impl Shell {
         use crate::shortcuts::*;
         crate::a11y::root_arrows(root.track_focus(&self.focus), self.focus.clone())
             .key_context(CONTEXT)
+            .capture_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                if shell.now_playing_shown && !shell.drawer_open && !window.has_active_dialog(cx) {
+                    let key = &event.keystroke;
+                    if shell.now_playing.read(cx).in_shorts(cx)
+                        && matches!(key.key.as_str(), "up" | "down")
+                        && !key.modifiers.modified()
+                    {
+                        if !event.is_held {
+                            shell.now_playing.update(cx, |view, cx| view.step_short(key.key == "down", cx));
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !key.modifiers.modified()
+                        && (shell.focus.is_focused(window)
+                            || shell.now_playing.read(cx).transport_focused(window)
+                            || window.focused(cx).is_none())
+                    {
+                        match key.key.as_str() {
+                            "up" | "down" => {
+                                shell.step_volume(if key.key == "up" { 1. } else { -1. }, window, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "left" | "right" if !crate::ymix_live::live_locked(cx) => {
+                                let delta = if key.key == "right" { 5000 } else { -5000 };
+                                shell.playback.update(cx, |p, cx| {
+                                    if p.seekable && !p.live {
+                                        p.seek_by(delta, cx);
+                                    }
+                                });
+                                cx.stop_propagation();
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    shell.now_playing.update(cx, |view, cx| view.player_key(event, window, cx));
+                }
+            }))
             .on_action(cx.listener(|shell, _: &TogglePlay, window, cx| shell.toggle_play_from_key(window, cx)))
             .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
                 let keystroke = &event.keystroke;
+                if matches!(keystroke.key.as_str(), "[" | "]")
+                    && !keystroke.modifiers.modified()
+                    && !event.is_held
+                    && !shell.now_playing_open
+                    && !shell.drawer_open
+                    && shell.section == Section::Discover
+                    && shell.discover_tab == DiscoverTab::Home
+                    && shell.stacks.get(&Section::Discover).is_none_or(|stack| stack.pushed.is_empty())
+                    && f32::from(window.viewport_size().width) - cx.global::<ScrollHost>().rail.get() >= 580.
+                    && let Some(feed) = shell.roots.get(&FeedSource::Home)
+                {
+                    feed.update(cx, |view, cx| view.step_feature(keystroke.key == "]", cx));
+                    cx.stop_propagation();
+                    return;
+                }
                 let nothing_focused = shell.focus.is_focused(window) || window.focused(cx).is_none();
                 if keystroke.key == "space"
                     && !keystroke.modifiers.modified()
@@ -2655,7 +2925,7 @@ impl Shell {
             .on_action(cx.listener(|shell, _: &ToggleDrawer, window, cx| {
                 let viewport = window.viewport_size();
                 let rail_mode = f32::from(viewport.width) >= 750. && f32::from(viewport.height) >= 480.;
-                if !rail_mode {
+                if !rail_mode || shell.now_playing_shown {
                     shell.drawer_open = !shell.drawer_open;
                     cx.notify();
                 }
@@ -2693,6 +2963,12 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.pending_float) {
+            self.float_player(window, cx);
+        }
+        if self.floating_player.is_some() && self.now_playing_open {
+            self.restore_player(cx);
+        }
         self.scale_factor = window.scale_factor();
         if window.focused(cx).is_none() {
             self.focus.focus(window, cx);
@@ -2728,11 +3004,11 @@ impl Render for Shell {
         let viewport = window.viewport_size();
         let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
         let rail_mode = width >= 750. && height >= 480.;
-        let rail_starts_open = width >= 1200.;
+        let rail_starts_open = width >= 1460.;
         if self.rail_starts_open_seen.replace(rail_starts_open).is_some_and(|seen| seen != rail_starts_open) {
             self.rail_toggled = None;
         }
-        if rail_mode {
+        if rail_mode && !self.now_playing_open {
             self.drawer_open = false;
         }
         let expanded = self.rail_toggled.unwrap_or(rail_starts_open);
@@ -2754,7 +3030,7 @@ impl Render for Shell {
         let wide = (shell_width > height && shell_width >= 600.) || shell_width >= 650.;
 
         let now_playing = self.now_playing_open && self.playback.read(cx).current().is_some();
-        if !now_playing {
+        if !now_playing && self.floating_player.is_none() {
             self.now_playing.read(cx).hide_video();
         }
         let depth = self.stacks.get(&self.section).map_or(0, |stack| stack.pushed.len());
@@ -2766,7 +3042,14 @@ impl Render for Shell {
         let host = cx.global::<ScrollHost>();
         let lifted = !now_playing && host.active.borrow().as_ref().is_some_and(|scroll| scroll.offset().y < px(0.));
         host.lifted.set(lifted);
+        host.rail.set(if rail_mode { rail_target } else { 0. });
         if now_playing != self.now_playing_shown {
+            if !now_playing && self.floating_player.is_none() {
+                self.playback.update(cx, |playback, cx| {
+                    playback.prefer_video = false;
+                    playback.set_video(false, cx);
+                });
+            }
             self.now_playing_shown = now_playing;
             self.now_playing.update(cx, |view, cx| view.set_shown(now_playing, cx));
             if now_playing {
@@ -2776,7 +3059,8 @@ impl Render for Shell {
                 window.focus(&opener, cx);
             }
         }
-        self.playback.update(cx, |playback, cx| playback.set_video_hidden(!now_playing, cx));
+        let video_visible = now_playing || self.floating_player.is_some();
+        self.playback.update(cx, |playback, cx| playback.set_video_hidden(!video_visible, cx));
         // Sign-in covers the whole window, rail and player bar included.
         let signing_in = match self.stacks.get(&self.section).and_then(|stack| stack.pushed.last()) {
             Some(Layer::SignIn(view)) if !now_playing => Some(view.clone()),
@@ -2789,17 +3073,45 @@ impl Render for Shell {
             view.into_any_element()
         } else {
             let main = self.render_main(rail_mode, wide, window, cx);
+            let main = if crate::reorder::reduce_motion(cx) {
+                main
+            } else {
+                let route = self.section.id() as usize * 100
+                    + self.discover_tab.id() as usize * 10
+                    + MusicTab::ALL.iter().position(|tab| *tab == self.music_tab).unwrap_or_default();
+                div()
+                    .size_full()
+                    .child(main)
+                    .with_animation(("page-fade", route), Animation::new(Duration::from_millis(290)), |page, phase| {
+                        let ease = 1. - (1. - phase).powi(3);
+                        page.relative().top(px(12. * (1. - ease))).opacity(0.35 + 0.65 * ease)
+                    })
+                    .into_any_element()
+            };
             h_flex()
                 .size_full()
                 .when(rail_mode, |row| row.child(self.render_rail(expanded, rail_width, cx)))
                 .child(div().flex_1().min_w_0().h_full().child(main))
                 .into_any_element()
         };
-        let drawer = (self.drawer_open && !covered).then(|| self.render_drawer(cx));
+        let drawer = (self.drawer_open && (!covered || now_playing)).then(|| self.render_drawer(cx));
         let root = self.shortcut_listeners(v_flex(), cx);
         root.relative()
             .size_full()
             .when(!now_playing, |shell| shell.bg(cx.theme().background))
+            .when(
+                !covered
+                    && matches!(self.section, Section::Discover | Section::YtMusic)
+                    && depth == 0
+                    && cx.theme().mode.is_dark(),
+                |shell| {
+                    shell.bg(linear_gradient(
+                        143.,
+                        linear_color_stop(rgb(0x510b18), 0.),
+                        linear_color_stop(rgb(0x070709), 0.68),
+                    ))
+                },
+            )
             .child(crate::a11y::frame_marker())
             .child(div().flex_1().min_h_0().w_full().child(body))
             .map(|shell| {
@@ -2902,4 +3214,14 @@ fn open_search_filter(view: &Entity<FeedView>, window: &mut Window, cx: &mut App
         window,
         cx,
     );
+}
+
+struct FloatingPlayer {
+    player: Entity<NowPlaying>,
+}
+
+impl Render for FloatingPlayer {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.player.clone())
+    }
 }

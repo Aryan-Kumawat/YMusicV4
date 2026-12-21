@@ -26,8 +26,6 @@ use crate::youtube_session::YoutubeSession;
 /// The JVM app's keys.
 const VOLUME_KEY: &str = "player.volume";
 pub const STABLE_VOLUME_KEY: &str = "playback.stableVolume";
-/// `"1"` audio only, `"0"` video.
-const AUDIO_ONLY_KEY: &str = "player.audioOnly";
 const LOOP_MODE_KEY: &str = "player.loopMode";
 const SHUFFLE_KEY: &str = "player.shuffle";
 const QUALITY_KEY: &str = "player.preferVideoQuality";
@@ -199,6 +197,18 @@ pub struct QueueItem {
 /// A local item's one art url (the JVM `LocalMedia.thumbnailUrl`) as its thumbnail list.
 fn art_thumb(url: String) -> Vec<YtThumb> {
     vec![YtThumb { url, w: None, h: None }]
+}
+
+/// Music search subtitles can include a media label and a play count around the artist.
+pub fn music_artist(name: &str) -> &str {
+    let mut fields = name.split(['·', '•']).map(str::trim);
+    let first = fields.next().unwrap_or_default();
+    let by = if first.eq_ignore_ascii_case("song") || first.eq_ignore_ascii_case("video") {
+        fields.next().unwrap_or(first)
+    } else {
+        first
+    };
+    by.trim_end_matches(" - Topic").trim_end_matches("VEVO").trim()
 }
 
 impl QueueItem {
@@ -473,6 +483,7 @@ pub struct Playback {
     rolled_generation: Option<u64>,
     pub state: PlaybackState,
     pub position_ms: i64,
+    pub repeat_range: Option<(i64, Option<i64>)>,
     pub duration_ms: i64,
     /// How far a streamed item is loaded; 0 for a local file, which needs no loading line.
     pub buffered_ms: i64,
@@ -502,6 +513,7 @@ pub struct Playback {
     /// Both loudness gains apply (the JVM `PlaybackConfig.stableVolume`).
     stable_volume: bool,
     pub volume: f32,
+    last_audible_volume: f32,
     /// A multiplier on `volume` for fades, 0..=1, never saved (the JVM PlayerImpl.fadeGain).
     fade_gain: f32,
     /// The user's own speed, pitch and tone, as saved.
@@ -532,6 +544,7 @@ pub struct Playback {
     _sleep: Option<Task<()>>,
     /// Video on: loads request pictures and the presenter shows them; off: audio only.
     pub video: bool,
+    pub prefer_video: bool,
     /// The YouTube engine's qualities from its catalog (the JVM `MsePlayer.applyCatalog`); no options
     /// until it reports.
     youtube_quality: VideoQualityState,
@@ -588,6 +601,7 @@ impl Playback {
             rolled_generation: None,
             state: PlaybackState::Uninitialized { is_initializing: false },
             position_ms: 0,
+            repeat_range: None,
             duration_ms: 0,
             buffered_ms: 0,
             live: false,
@@ -618,6 +632,7 @@ impl Playback {
                 .ok()
                 .flatten()
                 .is_none_or(|value| value != "false"),
+            last_audible_volume: saved_volume.filter(|v| *v > 0.).unwrap_or(0.5),
             volume: if muted { 0.0 } else { saved_volume.unwrap_or(1.0).clamp(0.0, 1.0) },
             fade_gain: 1.0,
             effects: AudioEffects::load(cx.global::<AppGraph>().settings.as_ref()),
@@ -640,7 +655,8 @@ impl Playback {
             caption_stream: None,
             _catalog: None,
             _sleep: None,
-            video: cx.global::<AppGraph>().settings.string(AUDIO_ONLY_KEY, "1").is_ok_and(|raw| raw == "0"),
+            video: false,
+            prefer_video: false,
             video_hidden: true,
             demoted: false,
             presenter: None,
@@ -1062,7 +1078,7 @@ impl Playback {
             Some(Active::YouTube) => self.reset_youtube(cx),
             None => {}
         }
-        self.load_current(cx);
+        self.load_selected(cx);
     }
 
     /// The current video's channel title and app link, when the player has named them.
@@ -1342,6 +1358,31 @@ impl Playback {
         }
     }
 
+    /// Mark A, then B, then clear. Reject ranges shorter than a second to avoid seek storms.
+    pub fn mark_range(&mut self, cx: &mut Context<Self>) {
+        if self.repeat_range.is_some() && (!self.seekable || self.live) {
+            self.repeat_range = None;
+        } else if self.seekable && !self.live && self.duration_ms > 0 {
+            self.repeat_range = match self.repeat_range {
+                None => Some((self.position_ms, None)),
+                Some((start, None)) if self.position_ms >= start + 1000 => Some((start, Some(self.position_ms))),
+                _ => None,
+            };
+        }
+        cx.notify();
+    }
+
+    fn check_range(&mut self, cx: &mut Context<Self>) {
+        if let Some((start, Some(end))) = self.repeat_range
+            && self.seekable
+            && !self.live
+            && self.position_ms >= end
+            && self.is_playing()
+        {
+            self.seek(start, cx);
+        }
+    }
+
     pub fn seek(&mut self, position_ms: i64, cx: &mut Context<Self>) {
         if self.current().is_none() {
             return;
@@ -1591,9 +1632,6 @@ impl Playback {
     }
 
     pub fn attach_presenter(&mut self, presenter: Arc<Presenter>) {
-        if self.presenter.is_some() {
-            return;
-        }
         self.presenter = Some(presenter);
         self.bind_presenter();
     }
@@ -1633,12 +1671,10 @@ impl Playback {
     /// A quality from the menu: audio only, or video at that quality (remembered for next time).
     pub fn set_quality(&mut self, quality: String, cx: &mut Context<Self>) {
         if quality == QUALITY_AUDIO_ONLY {
-            self.save_setting(AUDIO_ONLY_KEY, "1".to_owned(), cx);
             self.set_video(false, cx);
             return;
         }
         self.save_setting(QUALITY_KEY, quality.clone(), cx);
-        self.save_setting(AUDIO_ONLY_KEY, "0".to_owned(), cx);
         self.quality_preferred = quality;
         if !self.video {
             self.set_video(true, cx);
@@ -1691,7 +1727,14 @@ impl Playback {
         self.command(cx, move |engine, log| async move { engine.player_set_viewport(width, height, &log).await });
     }
 
+    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.set_volume(if self.volume > 0. { 0. } else { self.last_audible_volume }, cx);
+    }
+
     pub fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        if self.volume > 0. {
+            self.last_audible_volume = self.volume;
+        }
         self.volume = volume.clamp(0.0, 1.0);
         self.apply_volume();
         let settings = cx.global::<AppGraph>().settings.clone();
@@ -2033,6 +2076,14 @@ impl Playback {
     }
 
     fn load_current(&mut self, cx: &mut Context<Self>) {
+        self.repeat_range = None;
+        // Video is a choice for one item. Do not reconfigure the outgoing stream.
+        self.video = self.prefer_video && self.current().is_some_and(|item| item.video_id().is_some());
+        self.demoted = false;
+        self.load_selected(cx);
+    }
+
+    fn load_selected(&mut self, cx: &mut Context<Self>) {
         let Some(item) = self.current().cloned() else { return };
         self.load_generation += 1;
         self.position_ms = self.start_position_ms.max(0);
@@ -2261,6 +2312,7 @@ impl Playback {
         if let PlaybackState::Prepared { buffering, .. } = &mut self.state {
             *buffering = false;
         }
+        self.check_range(cx);
         self.check_skip(cx);
         self.maybe_preload_next(cx);
         cx.notify();
@@ -2627,6 +2679,7 @@ impl Playback {
                 });
             }
         }
+        self.check_range(cx);
         self.check_skip(cx);
         if !self.state.is_ended() {
             self.maybe_preload_next(cx);

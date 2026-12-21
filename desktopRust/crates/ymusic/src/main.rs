@@ -63,6 +63,7 @@ mod recent_captions;
 mod reorder;
 mod search_filter;
 mod search_view;
+mod seek_preview;
 mod selection;
 mod settings_lists;
 mod settings_view;
@@ -81,6 +82,7 @@ mod tab_row;
 mod telemetry;
 #[cfg(unix)]
 mod termination;
+mod timed_lyrics;
 mod tray_popup;
 mod video_details;
 mod video_layer;

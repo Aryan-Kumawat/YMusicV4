@@ -66,6 +66,8 @@ enum Draft {
 }
 
 pub struct VideoDetailsView {
+    inline: bool,
+    watch: bool,
     video_id: String,
     details: Option<YtVideoDetails>,
     details_error: Option<EngineError>,
@@ -103,6 +105,8 @@ pub struct VideoDetailsView {
     _subscriptions: Vec<Subscription>,
 }
 
+pub struct WatchDescription(pub Option<String>);
+impl EventEmitter<WatchDescription> for VideoDetailsView {}
 impl EventEmitter<Navigate> for VideoDetailsView {}
 
 impl VideoDetailsView {
@@ -114,6 +118,31 @@ impl VideoDetailsView {
             chrome(dialog, DIALOG_WIDTH, window).overlay_closable(false).on_ok(|_, _, _| false).child(panel.clone())
         });
         view
+    }
+
+    pub fn discussion(
+        video_id: String,
+        watch_scroll: Option<ScrollHandle>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        cx.new(|cx| {
+            let mut view = Self::new(video_id, window, cx);
+            view.inline = true;
+            if let Some(scroll) = watch_scroll {
+                view.watch = true;
+                view.scroll = scroll;
+            }
+            view.focus = FocusList::new(Some(view.scroll.clone()));
+            view.focused_first = true;
+            view
+        })
+    }
+
+    pub fn typing(&self, window: &Window, cx: &App) -> bool {
+        [&self.composer, &self.reply_input, &self.edit_input]
+            .iter()
+            .any(|field| field.read(cx).focus_handle(cx).is_focused(window))
     }
 
     fn new(video_id: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -133,6 +162,8 @@ impl VideoDetailsView {
         }
         let scroll = ScrollHandle::new();
         let mut view = Self {
+            inline: false,
+            watch: false,
             video_id,
             details: None,
             details_error: None,
@@ -182,6 +213,9 @@ impl VideoDetailsView {
                         };
                         if let Some(token) = details.comments_continuation.clone() {
                             view.reload_comments(token, cx);
+                        }
+                        if view.watch {
+                            cx.emit(WatchDescription(details.description.clone()));
                         }
                         view.details = Some(details);
                     }
@@ -561,7 +595,9 @@ impl VideoDetailsView {
         let Some(source) = FeedSource::from_link(url).or_else(|| Some(FeedSource::Channel(url.to_owned()))) else {
             return;
         };
-        window.close_dialog(cx);
+        if !self.inline {
+            window.close_dialog(cx);
+        }
         cx.emit(Navigate { source, title: Some(SharedString::from(title.to_owned())) });
     }
 
@@ -609,11 +645,14 @@ impl VideoDetailsView {
 
     fn render_header(&self, details: &YtVideoDetails, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme().clone();
-        let mut column = v_flex().gap_4().px_4().py_2();
-        if let Some(title) = &details.title {
+        let mut column = v_flex().gap_3().px_4().pb_3();
+        let mut author = h_flex().items_center().gap_2().flex_wrap().w_full();
+        if !self.watch
+            && let Some(title) = &details.title
+        {
             column = column.child(div().text_lg().font_bold().child(title.clone()));
         }
-        if !details.factoids.is_empty() {
+        if !self.watch && !details.factoids.is_empty() {
             let mut row = h_flex().w_full().gap_2().items_start();
             for factoid in &details.factoids {
                 let weight = factoid.value.chars().count().max(factoid.label.chars().count()).max(4) as f32;
@@ -641,8 +680,10 @@ impl VideoDetailsView {
         if let Some(name) = &details.channel_title {
             let (url, title) = (details.channel_url.clone(), name.clone());
             let row = h_flex().id("details-channel").role(Role::Button).aria_label(name.clone());
-            column = column.child(
+            author = author.child(
                 self.stop_item(row, cx)
+                    .flex_1()
+                    .min_w(px(150.))
                     .gap_4()
                     .items_center()
                     .rounded(px(8.))
@@ -708,20 +749,40 @@ impl VideoDetailsView {
                 cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
                 window.push_notification(t(Str::LinkCopied), cx);
             });
-        column = column.child(h_flex().gap_2().child(rating).child(Self::pill(cx).child(self.stop(share, cx))));
+        let mut actions = h_flex().gap_2().child(rating).child(Self::pill(cx).child(self.stop(share, cx)));
+        if self.watch {
+            let video_id = self.video_id.clone();
+            let save = Self::pill_button("watch-save", MaterialIcon::PlaylistAddOutlined)
+                .accessibility_label(t(Str::CdAddToPlaylist))
+                .tooltip(t(Str::CdAddToPlaylist))
+                .on_click(move |_, window, cx| crate::yt_playlist::AddToPlaylist::open(video_id.clone(), window, cx));
+            actions = actions.child(Self::pill(cx).child(self.stop(save, cx)));
+        }
+        column = column.child(author.child(actions));
+        let stats = details
+            .factoids
+            .iter()
+            .skip(usize::from(details.factoids.len() >= 3))
+            .map(|item| format!("{} {}", item.value, item.label).trim().to_owned())
+            .collect::<Vec<_>>()
+            .join("    ·    ");
         if let Some(description) = details.description.clone().filter(|text| !text.trim().is_empty()) {
             let open = self.description_open;
             // The clamp counts wrapped rows only, so hard breaks are cut here too.
             let lines: Vec<&str> = description.lines().collect();
-            let long = lines.len() > DESCRIPTION_LINES || description.chars().count() > DESCRIPTION_LINES * 90;
-            let shown = if open { description.clone() } else { lines[..lines.len().min(DESCRIPTION_LINES)].join("\n") };
+            let limit = if self.watch { 3 } else { DESCRIPTION_LINES };
+            let long = lines.len() > limit || description.chars().count() > limit * 60;
+            let shown = if open { description.clone() } else { lines[..lines.len().min(limit)].join("\n") };
             column = column.child(
                 v_flex()
                     .p_4()
                     .gap_2()
                     .rounded(px(8.))
                     .bg(theme.secondary)
-                    .child(div().text_sm().when(!open, |text| text.line_clamp(DESCRIPTION_LINES)).child(shown))
+                    .when(self.watch && !stats.is_empty(), |card| {
+                        card.child(div().text_sm().font_semibold().child(stats))
+                    })
+                    .child(div().text_sm().when(!open, |text| text.line_clamp(limit)).child(shown))
                     .when(long, |column| {
                         column.child(
                             self.stop(
@@ -1039,7 +1100,16 @@ impl VideoDetailsView {
                 .collect::<Vec<_>>()
                 .join(" ")
         });
-        let mut top = v_flex().gap_2().px_4().py_2().child(div().font_bold().child(count));
+        let mut top = v_flex().gap_2().px_4().py_2().child(
+            h_flex().items_center().gap_2().child(div().flex_1().font_bold().child(count)).when(self.watch, |row| {
+                row.child(Button::new("comments-top").small().ghost().label("Back to video").on_click(cx.listener(
+                    |view, _, _, cx| {
+                        view.scroll.set_offset(point(px(0.), px(0.)));
+                        cx.notify();
+                    },
+                )))
+            }),
+        );
         if details.comments_continuation.is_none() {
             top = top.child(div().text_sm().text_color(theme.muted_foreground).child(t(Str::VideoDetailsCommentsOff)));
         }
@@ -1134,7 +1204,7 @@ impl Render for VideoDetailsView {
         }
         let body = match (self.details.clone(), &self.details_error) {
             (Some(details), _) => v_flex()
-                .child(self.render_header(&details, cx))
+                .when(!self.inline || self.watch, |panel| panel.child(self.render_header(&details, cx)))
                 .child(self.render_comments(&details, cx))
                 .into_any_element(),
             (None, Some(error)) => v_flex()
@@ -1159,6 +1229,27 @@ impl Render for VideoDetailsView {
                 .child(Spinner::new().large())
                 .into_any_element(),
         };
+        if self.watch {
+            self.settle_more_focus(window, cx);
+            return self
+                .focus
+                .container(v_flex().id("watch-thread").w_full().flex_shrink_0(), 0..self.next_stop.get(), cx)
+                .child(body);
+        }
+        if self.inline {
+            self.settle_more_focus(window, cx);
+            return self
+                .focus
+                .container(v_flex().id("watch-discussion").w_full().flex_1().min_h_0(), 0..self.next_stop.get(), cx)
+                .child(
+                    div()
+                        .id("discussion-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .child(body),
+                );
+        }
         let close = press(
             &self.focus,
             self.next_stop(),

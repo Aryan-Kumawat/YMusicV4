@@ -2,6 +2,7 @@
 //! account library feed under a header (account card, then My channel / history / Watch later /
 //! Liked / Subscriptions as chips from 600 wide, rows below) that scrolls away with it.
 
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme, Icon, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
@@ -194,16 +195,36 @@ impl AccountView {
     }
 }
 
+/// A failed account request must not be mistaken for a logout or an empty feed.
+pub fn profile_failure(message: &str) -> AnyElement {
+    v_flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .child(crate::a11y::alert("account-check-error", message.to_owned()).text_center())
+        .child(
+            h_flex()
+                .gap_2()
+                .child(Button::new("retry-account").primary().label(t(Str::Retry)).on_click(|_, _, cx| {
+                    AccountController::global(cx).update(cx, |controller, cx| controller.on_login_complete(cx));
+                }))
+                .child(Button::new("leave-account").label(t(Str::AccountSignOut)).on_click(|_, _, cx| {
+                    AccountController::global(cx).update(cx, |controller, cx| controller.sign_out(cx));
+                })),
+        )
+        .into_any_element()
+}
+
 impl Render for AccountView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let controller = AccountController::global(cx);
-        let (signed_in, profile_ready) = {
-            let controller = controller.read(cx);
-            (controller.signed_in, controller.profile_ready)
-        };
-        // The Account tab waits for the profile before choosing; YT Music's Library tab follows the gate alone.
-        let waiting = !profile_ready && (self.header.is_some() || signed_in);
-        if waiting {
+        let controller = controller.read(cx);
+        if let Some(message) = &controller.profile_error {
+            return profile_failure(message);
+        }
+        let signed_in = controller.signed_in;
+        if !controller.profile_ready {
             div().size_full().flex().items_center().justify_center().child(Spinner::new()).into_any_element()
         } else if !signed_in {
             self.render_preface(window, cx)

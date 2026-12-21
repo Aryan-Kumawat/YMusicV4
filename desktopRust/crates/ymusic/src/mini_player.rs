@@ -12,7 +12,7 @@ use ym_i18n::{Str, t, tf};
 use ym_image_loader::async_image::async_image_of;
 
 use crate::a11y::{FocusList, SliderStop};
-use crate::action_icon::{HIT, action_icon, auto_mirrored, sized_action_icon};
+use crate::action_icon::{HIT, action_icon, sized_action_icon};
 use crate::assets::MaterialIcon;
 use crate::playback::{Playback, PlaybackState, QueueItem};
 use crate::queue_nav::LoopMode;
@@ -161,6 +161,8 @@ const STOP_SLEEP: usize = 8;
 const STOP_SEEK: usize = 9;
 const STOP_VOLUME: usize = 10;
 const STOP_LIVE: usize = 11;
+const STOP_VIDEO: usize = 12;
+const STOP_MUTE: usize = 13;
 /// One arrow press on the bar's seek slider and volume (the JVM `SEEK_KEY_STEP_MS`).
 const SEEK_STEP_MS: i64 = 5_000;
 const VOLUME_STEP: f32 = 0.05;
@@ -560,16 +562,25 @@ impl MiniPlayer {
                 })
                 .when(sleep, |row| row.child(self.sleep_button(sleep_remaining, sleep_after_current, cx)))
                 .child(
-                    div().px_1().child(
-                        auto_mirrored(if volume <= 0. {
-                            MaterialIcon::VolumeOff
-                        } else if volume < 0.5 {
-                            MaterialIcon::VolumeDown
-                        } else {
-                            MaterialIcon::VolumeUp
-                        })
-                        .size(px(BAR_SMALL_ICON))
-                        .text_color(theme.muted_foreground),
+                    self.focus.button(
+                        STOP_MUTE,
+                        sized_action_icon(
+                            "bar-mute",
+                            if volume <= 0. {
+                                MaterialIcon::VolumeOff
+                            } else if volume < 0.5 {
+                                MaterialIcon::VolumeDown
+                            } else {
+                                MaterialIcon::VolumeUp
+                            },
+                            if volume > 0. { "Mute" } else { "Unmute" },
+                            BAR_SMALL_ICON,
+                            28.,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.playback.update(cx, |player, cx| player.toggle_mute(cx));
+                        })),
+                        cx,
                     ),
                 )
                 .child({
@@ -591,6 +602,26 @@ impl MiniPlayer {
             .bg(crate::shell::chrome_tone(cx))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(ToggleNowPlaying)))
             .child(info)
+            .when(item.video_id().is_some() && !live_locked, |bar| {
+                bar.child(
+                    self.focus.button(
+                        STOP_VIDEO,
+                        sized_action_icon(
+                            "watch",
+                            MaterialIcon::OndemandVideoOutlined,
+                            t(Str::A11yKindVideo),
+                            BAR_SMALL_ICON,
+                            HIT,
+                        )
+                        .on_click(cx.listener(|player, _, _, cx| {
+                            cx.stop_propagation();
+                            player.playback.update(cx, |playback, cx| playback.set_video(true, cx));
+                            cx.emit(ToggleNowPlaying);
+                        })),
+                        cx,
+                    ),
+                )
+            })
             .child(transport)
             .children(side_controls)
             .into_any_element()

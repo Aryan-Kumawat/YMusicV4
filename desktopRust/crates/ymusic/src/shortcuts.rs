@@ -82,18 +82,19 @@ pub const HELP: &[HelpRow] = &[
     row(&["f11"], Str::CdFullscreen),
     row(&[secondary!("n")], Str::ShortcutsNowPlaying),
     row(&[secondary!("m")], Str::ShortcutsNavMenu),
-    row(&[secondary!("f")], Str::CdSearch),
+    row(&[secondary!("f"), "/"], Str::CdSearch),
     HelpRow { keys: &[secondary!("1"), secondary!("9")], range: true, label: Str::ShortcutsSwitchTabs },
     row(&["escape"], Str::ShortcutsEscape),
     row(&["escape escape"], Str::CdBack),
     row(&["f5", secondary!("r")], Str::Reload),
-    row(&["f1"], Str::ShortcutsHelp),
+    row(&["f1", "?"], Str::ShortcutsHelp),
     row(&[secondary!("q")], Str::TrayQuit),
 ];
 
 pub fn bind(cx: &mut App) {
     let context = Some(CONTEXT);
     cx.bind_keys([
+        KeyBinding::new("/", OpenSearch, Some(CONTEXT_NOT_TYPING)),
         KeyBinding::new("f8", TogglePlay, context),
         KeyBinding::new("f7", SeekBackward, context),
         KeyBinding::new("f9", SeekForward, context),
@@ -103,6 +104,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new(secondary!("q"), Quit, context),
         KeyBinding::new("f11", ToggleFullscreen, context),
         KeyBinding::new("f1", ShowShortcuts, context),
+        KeyBinding::new("shift-/", ShowShortcuts, Some(CONTEXT_NOT_TYPING)),
+        KeyBinding::new("?", ShowShortcuts, Some(CONTEXT_NOT_TYPING)),
         KeyBinding::new("f5", Refresh, context),
         KeyBinding::new("ctrl-r", Refresh, context),
         #[cfg(target_os = "macos")]

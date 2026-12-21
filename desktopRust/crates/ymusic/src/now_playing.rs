@@ -1,8 +1,7 @@
 //! Now Playing, laid out like the JVM desktop app. Landscape (W > H and W >= 640): the video on the left
 //! with overlay controls, the queue pane on the right (`clamp(0.3W, 320, 480)`) under its top bar, or
 //! with the queue hidden the video alone. Narrow: top bar, video full width, title, then the queue.
-//! Full screen (a full-screen window) keeps the landscape layout; a portrait one is the video alone,
-//! without the queue toggle. The window full screen by itself (F11) keeps the layout above.
+//! Player full screen hides the queue. Window full screen by itself (F11) keeps the layout above.
 //! The video box is painted by `video_layer`: a native view behind the window on macOS, CPU pictures elsewhere.
 
 use std::cell::Cell;
@@ -38,6 +37,7 @@ use crate::reorder::{Reorder, ReorderEvent};
 use crate::settings_view::accent_choice_menu;
 use crate::spinner::Spinner;
 use crate::sponsor_block::SponsorBlock;
+use crate::timed_lyrics::Lyrics;
 #[cfg(not(target_os = "windows"))]
 use crate::video_layer::VideoLayer;
 #[cfg(target_os = "windows")]
@@ -65,6 +65,11 @@ const STOP_CHANNEL: usize = 8;
 const STOP_CHANNEL_OVERLAY: usize = 9;
 const STOP_QUEUE_MORE: usize = 10;
 const STOP_LOCATE: usize = 11;
+const STOP_SEARCH: usize = 12;
+const STOP_DETAILS: usize = 13;
+const STOP_SHARE: usize = 14;
+const STOP_AUDIO: usize = 15;
+const STOP_RANGE: usize = 16;
 /// The video controls, as arrow stops of their own list, in their rows' order: transport, the time row,
 /// the seek bar, video-only full screen's actions row, the failure's actions.
 const OVERLAY_REWIND: usize = 0;
@@ -89,6 +94,8 @@ const OVERLAY_SHARE: usize = 18;
 const OVERLAY_SIGN_IN: usize = 19;
 const OVERLAY_RETRY: usize = 20;
 const OVERLAY_CLOSE: usize = 21;
+const OVERLAY_MUTE: usize = 22;
+const OVERLAY_VOLUME: usize = 23;
 const MENU_CAPTIONS: u8 = 1;
 const MENU_QUALITY: u8 = 2;
 const MENU_MORE: u8 = 4;
@@ -104,7 +111,11 @@ const QUEUE_HANDLE_ICON: f32 = 18.;
 const TOP_BAR: f32 = 40.;
 
 pub enum NowPlayingEvent {
+    Home,
+    Menu,
     Close,
+    Search,
+    FloatVideo,
     Download(DownloadTarget),
     OpenSpeedPitch,
     OpenEqualizer,
@@ -112,6 +123,7 @@ pub enum NowPlayingEvent {
     SignIn,
     /// Open the video's details and comments.
     Details(String),
+    DiscussionChannel(crate::feed::Navigate),
     /// Open a channel page (an app link).
     OpenChannel {
         url: String,
@@ -124,7 +136,35 @@ pub enum NowPlayingEvent {
     },
 }
 
+struct Discussion {
+    video_id: String,
+    view: Entity<crate::video_details::VideoDetailsView>,
+    _navigate: Subscription,
+    _metadata: Subscription,
+}
+
 pub struct NowPlaying {
+    discussion: Option<Discussion>,
+    watch_page: bool,
+    pub short_ids: Vec<String>,
+    short_scroll: Option<Instant>,
+    music_tab: usize,
+    lyrics: Lyrics,
+    lyric_source: Option<crate::playback::Source>,
+    lyric_request: u64,
+    lyric_shift: i64,
+    lyric_focus: bool,
+    karaoke: bool,
+    verse_start: Cell<Option<(usize, Instant, bool)>>,
+    clip_start: Option<(usize, Instant)>,
+    timing_open: bool,
+    theatre: bool,
+    watch_scroll: ScrollHandle,
+    stage_height: f32,
+    marks: Vec<i64>,
+    compact_queue: bool,
+    show_stats: bool,
+    picture_click: Option<Task<()>>,
     playback: Entity<Playback>,
     /// Queue items' Library rows by media id, as the JVM Up next menu looks them up: `None` while
     /// the lookup runs, `Some(false)` when the row is gone.
@@ -153,6 +193,17 @@ pub struct NowPlaying {
     dragging_seek: bool,
     /// Where a seek-bar drag points; the clock shows it while dragging (the JVM scrubMs).
     scrub_ms: Option<i64>,
+    hover_seek: Option<f32>,
+    preview_video: Option<String>,
+    storyboard: Option<crate::seek_preview::Storyboard>,
+    preview_sheets: std::collections::VecDeque<(u32, Option<image::RgbaImage>)>,
+    preview_task: Option<Task<()>>,
+    preview_tile: Option<((u32, u32), Arc<RenderImage>)>,
+    seek_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    chapter_video: Option<String>,
+    chapters: Vec<(i64, String)>,
+    chapters_open: bool,
+    description: Option<String>,
     /// The video controls are up: a click on the picture toggles them, a key, the seek bar or a
     /// pause shows them, and they hide `CONTROLS_HIDE_AFTER` past `shown_at` while playing.
     controls_shown: bool,
@@ -173,6 +224,7 @@ pub struct NowPlaying {
     fullscreen: bool,
     /// The JVM `nowPlayingQueueShown`: landscape shows the queue beside the video, in full screen too.
     queue_shown: bool,
+    volume: Entity<SliderState>,
     /// The window was landscape at the last render: wider than tall, and at least 640 wide.
     landscape: bool,
     /// The window has been seen full screen since Now Playing's full screen began: every OS confirms
@@ -181,6 +233,8 @@ pub struct NowPlaying {
     /// The JVM `videoFillScreen`: the video alone takes its whole box as the picture; never saved, off
     /// whenever another layout shows.
     video_fill: bool,
+    pub floating: bool,
+    video_window: Option<WindowId>,
     /// The shell shows Now Playing.
     shown: bool,
     /// The window is in sight: the followed room's chart is viewed only then ([`LiveRoomView::set_started`]).
@@ -384,6 +438,8 @@ impl NowPlaying {
         cx: &mut Context<Self>,
     ) -> Self {
         let was_playing = playback.read(cx).is_playing();
+        let initial_volume = playback.read(cx).volume;
+        let volume = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.01).default_value(initial_volume));
         let seek = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.001));
         let subscriptions = vec![
             cx.observe(&sponsor_block, |_, _, cx| cx.notify()),
@@ -393,6 +449,20 @@ impl NowPlaying {
                     view.show_controls(cx);
                 }
                 view.was_playing = playing;
+                let player = playback.read(cx);
+                if playing
+                    && !player.video
+                    && view.live_room.is_none()
+                    && let Some(track) = player.current()
+                    && !track.live
+                    && view.lyric_source.as_ref() != Some(&track.source)
+                {
+                    view.fetch_lyrics(track.clone(), false, cx);
+                }
+                let level = playback.read(cx).volume;
+                if view.volume.read(cx).value().end() != level {
+                    view.volume.update(cx, |slider, cx| slider.set_value(level, window, cx));
+                }
                 if !view.dragging_seek {
                     let playback = playback.read(cx);
                     let fraction = if playback.duration_ms > 0 {
@@ -403,6 +473,13 @@ impl NowPlaying {
                     view.seek.update(cx, |slider, cx| slider.set_value(fraction, window, cx));
                 }
                 cx.notify();
+            }),
+            cx.subscribe(&volume, |view, _, event: &SliderEvent, cx| {
+                let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+                view.show_controls(cx);
+                if view.playback.read(cx).volume != value.end() {
+                    view.playback.update(cx, |player, cx| player.set_volume(value.end(), cx));
+                }
             }),
             cx.subscribe(&seek, |view, _, event: &SliderEvent, cx| match event {
                 SliderEvent::Change(value) => {
@@ -461,6 +538,17 @@ impl NowPlaying {
             seek,
             dragging_seek: false,
             scrub_ms: None,
+            hover_seek: None,
+            preview_video: None,
+            storyboard: None,
+            preview_sheets: Default::default(),
+            preview_task: None,
+            preview_tile: None,
+            seek_bounds: Rc::default(),
+            chapter_video: None,
+            chapters: Vec::new(),
+            chapters_open: false,
+            description: None,
             controls_shown: true,
             was_playing,
             shown_at: Rc::new(Cell::new(Instant::now())),
@@ -472,9 +560,34 @@ impl NowPlaying {
             keyboard_in_controls: Cell::new(false),
             fullscreen: false,
             queue_shown: true,
+            discussion: None,
+            watch_page: false,
+            short_ids: Vec::new(),
+            short_scroll: None,
+            music_tab: 0,
+            lyrics: Lyrics::Idle,
+            lyric_source: None,
+            lyric_request: 0,
+            lyric_shift: 0,
+            lyric_focus: false,
+            karaoke: cx.global::<AppGraph>().settings.get_raw("music.karaoke").ok().flatten().as_deref()
+                != Some("false"),
+            verse_start: Cell::new(None),
+            clip_start: None,
+            timing_open: false,
+            theatre: false,
+            watch_scroll: ScrollHandle::new(),
+            stage_height: 0.,
+            marks: Vec::new(),
+            compact_queue: false,
+            show_stats: false,
+            picture_click: None,
+            volume,
             landscape: false,
             fullscreen_confirmed: false,
             video_fill: false,
+            floating: false,
+            video_window: None,
             live_rows: Default::default(),
             shown: false,
             ymix_started: true,
@@ -485,16 +598,24 @@ impl NowPlaying {
     }
 
     /// Debug: `YMUSIC_DEV_NOWPLAYING=captions[:key,key*n,…]` opens the caption picker once the video's
-    /// tracks are known, `fullscreen[:…]` enters full screen once it plays; then those keys are
+    /// tracks are known. `watch[:…]` waits for progress, `fullscreen[:…]` also enters full screen. Keys are
     /// pressed (`*n`: n times) through the window's key dispatch.
     fn dev_hook(window: &mut Window, cx: &mut Context<Self>) {
         let Some(spec) = std::env::var("YMUSIC_DEV_NOWPLAYING").ok().filter(|_| cfg!(debug_assertions)) else {
             return;
         };
         let (surface, keys) = spec.split_once(':').unwrap_or((spec.as_str(), ""));
+        let surface_full = surface == "fullscreen";
+        let floating = surface == "pip";
+        let preview = match surface {
+            "preview-hover" => Some(false),
+            "preview-drag" => Some(true),
+            _ => None,
+        };
+        let restore_floating = !keys.is_empty();
         let captions = match surface {
             "captions" => true,
-            "fullscreen" => false,
+            "shorts" | "fullscreen" | "watch" | "pip" | "preview-hover" | "preview-drag" => false,
             _ => return,
         };
         let mut presses: Vec<&'static str> = if captions { vec!["enter"] } else { Vec::new() };
@@ -510,7 +631,11 @@ impl NowPlaying {
                 let ready = this.update(cx, |view, cx| {
                     view.show_controls(cx);
                     let playback = view.playback.read(cx);
-                    if captions { !playback.caption_tracks.is_empty() } else { playback.is_playing() }
+                    if captions {
+                        !playback.caption_tracks.is_empty()
+                    } else {
+                        playback.is_playing() && playback.position_ms > 0 && !playback.is_buffering_or_loading()
+                    }
                 });
                 match ready {
                     Ok(true) => break,
@@ -518,7 +643,26 @@ impl NowPlaying {
                     Err(_) => return,
                 }
             }
-            if !captions && this.update_in(cx, |view, window, cx| view.toggle_fullscreen(window, cx)).is_err() {
+            if let Some(drag) = preview {
+                this.update(cx, |view, cx| {
+                    view.hover_seek = Some(0.32);
+                    if drag {
+                        view.seek.update(cx, |_, cx| cx.emit(SliderEvent::Change(0.58.into())));
+                    }
+                    view.show_controls(cx);
+                })
+                .ok();
+                return;
+            }
+            if floating {
+                this.update(cx, |_, cx| cx.emit(NowPlayingEvent::FloatVideo)).ok();
+                if restore_floating {
+                    executor.timer(Duration::from_secs(6)).await;
+                    this.update(cx, |_, cx| cx.emit(NowPlayingEvent::Close)).ok();
+                }
+                return;
+            }
+            if surface_full && this.update_in(cx, |view, window, cx| view.toggle_fullscreen(window, cx)).is_err() {
                 return;
             }
             executor.timer(Duration::from_millis(500)).await;
@@ -548,6 +692,12 @@ impl NowPlaying {
     /// The shell shows or hides Now Playing.
     pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
         self.shown = shown;
+        if !shown {
+            self.picture_click = None;
+        }
+        if !shown && !self.floating {
+            self.hover_seek = None;
+        }
         self.sync_live_room(cx);
     }
 
@@ -587,8 +737,11 @@ impl NowPlaying {
     }
 
     fn ensure_video_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.video_layer.is_some() {
+        if self.video_layer.is_some() && self.video_window == Some(window.window_handle().window_id()) {
             return;
+        }
+        if let Some(layer) = self.video_layer.take() {
+            layer.hide();
         }
         let Some(layer) = VideoLayer::attach(window) else { return };
         let layer = Rc::new(layer);
@@ -616,6 +769,7 @@ impl NowPlaying {
                 self.playback.update(cx, |playback, _| playback.attach_presenter(presenter));
             }
         }
+        self.video_window = Some(window.window_handle().window_id());
         self.video_layer = Some(layer);
     }
 
@@ -648,6 +802,7 @@ impl NowPlaying {
         if self.controls_shown
             && self.playback.read(cx).is_playing()
             && !self.dragging_seek
+            && self.hover_seek.is_none()
             && self.held_menus.get() == 0
             && !self.keyboard_in_controls.get()
             && self.shown_at.get().elapsed() >= CONTROLS_HIDE_AFTER
@@ -657,9 +812,176 @@ impl NowPlaying {
         }
     }
 
+    pub fn transport_focused(&self, window: &Window) -> bool {
+        self.play_focus.is_focused(window)
+    }
+
+    fn set_discussion(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if open == self.discussion.is_some() {
+            return;
+        }
+        self.discussion = if open {
+            let Some(video_id) = self.playback.read(cx).current().and_then(|item| item.video_id()).map(str::to_owned)
+            else {
+                return;
+            };
+            let view = crate::video_details::VideoDetailsView::discussion(
+                video_id.clone(),
+                self.watch_page.then(|| self.watch_scroll.clone()),
+                window,
+                cx,
+            );
+            let metadata = cx.subscribe(&view, |player, _, event: &crate::video_details::WatchDescription, cx| {
+                player.chapters = event.0.as_deref().map(parse_chapters).unwrap_or_default();
+                player.description = event.0.clone();
+                cx.notify();
+            });
+            let navigate = cx.subscribe(&view, |_, _, event: &crate::feed::Navigate, cx| {
+                cx.emit(NowPlayingEvent::DiscussionChannel(crate::feed::Navigate {
+                    source: event.source.clone(),
+                    title: event.title.clone(),
+                }));
+            });
+            Some(Discussion { video_id, view, _navigate: navigate, _metadata: metadata })
+        } else {
+            None
+        };
+        cx.notify();
+    }
+
+    fn discussion_tabs(&self, cx: &mut Context<Self>) -> Div {
+        let open = self.discussion.is_some();
+        let tab = |id: &'static str, label: &'static str, active: bool| {
+            let button = Button::new(id).rounded_full().small().label(label);
+            if active { button.primary() } else { button.outline() }.toggled(active)
+        };
+        h_flex()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .items_center()
+            .child(
+                tab("watch-up-next", t(Str::UpNext), !open)
+                    .on_click(cx.listener(|view, _, window, cx| view.set_discussion(false, window, cx))),
+            )
+            .child(
+                tab("watch-comments", t(Str::VideoDetailsComments), open)
+                    .tooltip("Comments (D)")
+                    .on_click(cx.listener(|view, _, window, cx| view.set_discussion(true, window, cx))),
+            )
+    }
+
     /// Any key brings hidden controls back, so Tab can reach them again.
-    fn key_shows_controls(&mut self, _: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn player_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.discussion.as_ref().is_some_and(|panel| panel.view.read(cx).typing(window, cx)) {
+            return;
+        }
         self.show_controls(cx);
+        let modifiers = &event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        if !modifiers.platform && !modifiers.alt && self.held_menus.get() == 0 && !crate::ymix_live::live_locked(cx) {
+            let p = self.playback.read(cx);
+            match key {
+                "." | "," | ">" | "<" | "period" | "comma"
+                    if !modifiers.control
+                        && (modifiers.shift || matches!(key, "<" | ">"))
+                        && !p.live
+                        && !p.rate_locked =>
+                {
+                    let mut effects = p.effects;
+                    let faster = matches!(key, "." | ">" | "period");
+                    effects.speed = (effects.speed + if faster { 0.25 } else { -0.25 }).clamp(0.25, 4.);
+                    self.playback.update(cx, |p, cx| p.set_effects(effects, cx));
+                    window.push_notification(format!("Playback speed  {:.2}×", effects.speed), cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "n" | "N" | "p" | "P" if modifiers.shift && !modifiers.control => {
+                    if !event.is_held {
+                        let next = key.eq_ignore_ascii_case("n");
+                        if self.in_shorts(cx) {
+                            self.step_short(next, cx);
+                        } else {
+                            self.playback.update(cx, |p, cx| if next { p.next(cx) } else { p.previous(cx) });
+                        }
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "left" | "right" if modifiers.control && !modifiers.shift && self.watch_page => {
+                    self.watch_command(if key == "left" { "[" } else { "]" }, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "." | "," | "period" | "comma"
+                    if !modifiers.modified() && p.video && p.seekable && !p.is_playing() && !p.live =>
+                {
+                    let ms = if self.quality_choices(cx).is_some_and(|q| q.label.contains("p60")) { 17 } else { 33 };
+                    let step = if matches!(key, "." | "period") { ms } else { -ms };
+                    self.playback.update(cx, |p, cx| p.seek_by(step, cx));
+                    cx.stop_propagation();
+                    return;
+                }
+                "home" | "end" if !modifiers.modified() && p.seekable && !p.live => {
+                    self.playback.update(cx, |p, cx| p.seek(if key == "home" { 0 } else { p.duration_ms.max(0) }, cx));
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if event.is_held
+            || modifiers.platform
+            || modifiers.control
+            || modifiers.alt
+            || modifiers.shift
+            || self.held_menus.get() != 0
+        {
+            return;
+        }
+        if self.watch_page && !self.fullscreen && self.watch_command(event.keystroke.key.as_str(), window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "w" if !self.watch_page && self.live_room.is_none() && self.shows_audio_only(cx) => {
+                self.toggle_karaoke(cx);
+            }
+            "d" if !self.watch_page && self.live_room.is_none() && self.shows_audio_only(cx) => {
+                self.music_tab = if self.music_tab == 2 { 1 } else { 2 };
+                cx.notify();
+            }
+            "t" if !self.watch_page && self.live_room.is_none() && self.shows_audio_only(cx) => {
+                if self.music_tab == 1 && matches!(self.lyrics, Lyrics::Timed(_)) {
+                    self.lyric_focus = !self.lyric_focus;
+                }
+                self.music_tab = 1;
+                cx.notify();
+            }
+            "r" if !crate::ymix_live::live_locked(cx) => self.playback.update(cx, |player, cx| player.mark_range(cx)),
+            "i" if !self.fullscreen => cx.emit(NowPlayingEvent::Close),
+            "f" => self.toggle_fullscreen(window, cx),
+            "t" if (self.landscape || self.watch_page) && !self.fullscreen => self.toggle_queue(cx),
+            "d" if self.watch_page && !self.video_only() => {
+                self.compact_queue = false;
+                let offset = if self.watch_scroll.offset().y < px(-10.) { 0. } else { -self.stage_height - 52. };
+                self.watch_scroll.set_offset(point(px(0.), px(offset)));
+                cx.notify();
+            }
+            "d" if !self.video_only() => self.set_discussion(self.discussion.is_none(), window, cx),
+            "m" => self.playback.update(cx, |player, cx| player.toggle_mute(cx)),
+            "c" => self.playback.update(cx, |player, cx| player.set_captions(!player.captions, cx)),
+            key if key.len() == 1 && key.as_bytes()[0].is_ascii_digit() && !crate::ymix_live::live_locked(cx) => {
+                let tenth = i64::from(key.as_bytes()[0] - b'0');
+                self.playback.update(cx, |player, cx| {
+                    if player.seekable && !player.live && player.duration_ms > 0 {
+                        player.seek(player.duration_ms * tenth / 10, cx);
+                    }
+                });
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 
     /// Keeps the controls up while the menu `bit` is open, and for the usual delay after it closes.
@@ -673,6 +995,9 @@ impl NowPlaying {
 
     /// Enters full screen, or leaves it together with the window's.
     fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.floating {
+            return;
+        }
         if self.fullscreen {
             self.end_fullscreen();
             if window.is_fullscreen() {
@@ -694,14 +1019,33 @@ impl NowPlaying {
     }
 
     fn toggle_queue(&mut self, cx: &mut Context<Self>) {
-        self.queue_shown = !self.queue_shown;
+        if self.watch_page {
+            self.compact_queue = false;
+            self.theatre = !self.theatre;
+            self.watch_scroll.set_offset(point(px(0.), px(0.)));
+        } else {
+            self.queue_shown = !self.queue_shown;
+        }
         self.show_controls(cx);
     }
 
     /// The video alone, with its own controls layout: landscape with the queue hidden, or a portrait
     /// full screen.
+    pub fn leave_theatre(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.compact_queue {
+            self.compact_queue = false;
+            cx.notify();
+            return true;
+        }
+        if !self.watch_page || !self.theatre {
+            return false;
+        }
+        self.toggle_queue(cx);
+        true
+    }
+
     fn video_only(&self) -> bool {
-        if self.landscape { !self.queue_shown } else { self.fullscreen }
+        self.floating || self.fullscreen || (!self.watch_page && self.landscape && !self.queue_shown)
     }
 
     fn render_play_button(
@@ -742,7 +1086,86 @@ impl NowPlaying {
         shown
     }
 
-    fn render_video(&mut self, current: &QueueItem, fill: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn seek_preview_time(&self, duration: i64) -> Option<i64> {
+        self.scrub_ms.or_else(|| self.hover_seek.map(|fraction| (duration as f32 * fraction) as i64))
+    }
+
+    fn reset_preview(&mut self, window: &mut Window, cx: &App) {
+        self.preview_video = None;
+        self.storyboard = None;
+        self.preview_sheets.clear();
+        self.preview_task = None;
+        if let Some((_, image)) = self.preview_tile.take()
+            && let Err(error) = window.drop_image(image)
+        {
+            cx.global::<AppGraph>().log.warn("Could not release a seek preview image", Some(error.as_ref()));
+        }
+    }
+
+    fn sync_seek_preview(&mut self, video_id: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preview_video.is_some() && self.preview_video.as_deref() != video_id {
+            self.reset_preview(window, cx);
+        }
+        let playback = self.playback.read(cx);
+        if playback.live || !playback.seekable || self.video_layer.is_none() {
+            return;
+        }
+        let duration = playback.duration_ms;
+        let Some(time) = self.seek_preview_time(duration).filter(|_| duration > 0) else { return };
+        let Some(video_id) = video_id else { return };
+        if self.preview_video.is_none() {
+            let id = video_id.to_owned();
+            self.preview_video = Some(id.clone());
+            let result = crate::graph::on_core(cx, async move { crate::seek_preview::storyboard(&id).await });
+            self.preview_task = Some(cx.spawn(async move |view, cx| {
+                let result = result.await.flatten();
+                view.update(cx, |view, cx| {
+                    view.storyboard = result;
+                    view.preview_task = None;
+                    cx.notify();
+                })
+                .ok();
+            }));
+            return;
+        }
+        let Some(board) = self.storyboard.clone() else { return };
+        let target = board.frame(time);
+        if self.preview_tile.as_ref().is_some_and(|(frame, _)| *frame == target) {
+            return;
+        }
+        if let Some((_, image)) = self.preview_tile.take()
+            && let Err(error) = window.drop_image(image)
+        {
+            cx.global::<AppGraph>().log.warn("Could not release a seek preview image", Some(error.as_ref()));
+        }
+        if let Some((_, sheet)) = self.preview_sheets.iter().find(|(index, _)| *index == target.0) {
+            self.preview_tile =
+                sheet.as_ref().and_then(|image| board.tile(image, target.1)).map(|image| (target, image));
+        } else if self.preview_task.is_none() {
+            let result = crate::graph::on_core(cx, async move { board.sheet(target.0).await });
+            self.preview_task = Some(cx.spawn(async move |view, cx| {
+                let result = result.await.flatten();
+                view.update(cx, |view, cx| {
+                    if view.preview_sheets.len() >= 4 {
+                        view.preview_sheets.pop_front();
+                    }
+                    view.preview_sheets.push_back((target.0, result));
+                    view.preview_task = None;
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+    }
+
+    fn render_video(
+        &mut self,
+        current: &QueueItem,
+        fill: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.sync_seek_preview(current.video_id(), window, cx);
         let audio_only = self.shows_audio_only(cx);
         let playback = self.playback.read(cx);
         let playing = playback.is_playing();
@@ -755,11 +1178,17 @@ impl NowPlaying {
         let video_box = self.video_box.clone();
         let show_video = !audio_only && layer.is_some();
         let controls = self.controls_shown;
-        let overlay =
-            controls.then(|| self.render_overlay(current, playing, buffering, (&play_clock, duration, seekable), cx));
+        let overlay = (controls && (!self.in_shorts(cx) || self.video_only()))
+            .then(|| self.render_overlay(current, playing, buffering, (&play_clock, duration, seekable), cx));
 
         div()
             .id("video-area")
+            .on_mouse_move(cx.listener(|view, _, _, cx| {
+                view.shown_at.set(Instant::now());
+                if !view.controls_shown {
+                    view.show_controls(cx);
+                }
+            }))
             .relative()
             .overflow_hidden()
             .map(|frame| if fill { frame.size_full() } else { frame.w_full().aspect_ratio(16. / 9.) })
@@ -792,9 +1221,24 @@ impl NowPlaying {
                     .on_mouse_up_out(MouseButton::Left, cx.listener(|view, _, _, _| view.picture_pressed = false))
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(|view, _, _, cx| {
+                        cx.listener(|view, event: &MouseUpEvent, window, cx| {
                             if std::mem::take(&mut view.picture_pressed) {
-                                view.toggle_controls(cx);
+                                if event.click_count == 2 {
+                                    view.picture_click = None;
+                                    view.toggle_fullscreen(window, cx);
+                                } else if view.watch_page {
+                                    let executor = cx.background_executor().clone();
+                                    view.picture_click = Some(cx.spawn(async move |weak, cx| {
+                                        executor.timer(Duration::from_millis(260)).await;
+                                        weak.update(cx, |player, cx| {
+                                            player.playback.update(cx, |playback, cx| playback.toggle(cx));
+                                            player.show_controls(cx);
+                                        })
+                                        .ok();
+                                    }));
+                                } else {
+                                    view.toggle_controls(cx);
+                                }
                             }
                         }),
                     ),
@@ -872,7 +1316,7 @@ impl NowPlaying {
                     cx,
                 ));
 
-        let time_size = px(10. * scale);
+        let time_size = px(11. * scale);
         let elapsed = play_clock.elapsed.as_ref().map(|elapsed| format!("{elapsed} / "));
         let total_color = play_clock.total_color(cx.theme().primary, rgb(OVERLAY_INK).into());
         let total = match play_clock.live_button("np-live", seekable, &self.playback) {
@@ -905,16 +1349,89 @@ impl NowPlaying {
             .then(|| self.quality_chip(Some(self.overlay_focus.handle(OVERLAY_QUALITY, cx)), Some(scale), cx))
             .flatten()
             .map(|chip| self.overlay_focus.wrap(OVERLAY_QUALITY, chip, cx));
+        let volume = self.playback.read(cx).volume;
+        let percent = (volume * 100.).round() as i32;
+        let speaker = if volume <= 0. {
+            MaterialIcon::VolumeOff
+        } else if volume < 0.5 {
+            MaterialIcon::VolumeDown
+        } else {
+            MaterialIcon::VolumeUp
+        };
+        let mute = transport_icon("watch-mute", speaker, if volume > 0. { "Mute (M)" } else { "Unmute (M)" }, cx)
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.show_controls(cx);
+                view.playback.update(cx, |player, cx| player.toggle_mute(cx));
+            }));
+        let sound = h_flex()
+            .items_center()
+            .gap_1()
+            .rounded_full()
+            .bg(rgba(0x00000080))
+            .child(self.overlay_focus.button(OVERLAY_MUTE, mute, cx))
+            .when(self.video_box.get().0 >= (if self.watch_page { 555 } else { 460 }), |row| {
+                let label = tf(Str::SoundVolume, &[&percent]);
+                let stop = SliderStop { step: Some(0.05), ..SliderStop::new("watch-volume", label.clone()) };
+                let slider = Slider::new(&self.volume).bg(white()).text_color(white()).accessibility_label(label);
+                let width = if self.video_box.get().0 < 590 { 54. } else { 84. };
+                row.child(self.overlay_focus.slider(OVERLAY_VOLUME, &self.volume, stop, slider, cx).w(px(width)))
+                    .child(div().text_xs().w(px(42.)).text_color(white()).child(format!("{percent}%")))
+            })
+            .on_scroll(cx.listener(|view, event: &ScrollEvent, window, cx| {
+                let dy = f32::from(event.delta.pixel_delta(window.line_height()).y);
+                if dy != 0. {
+                    view.show_controls(cx);
+                    view.playback.update(cx, |p, cx| p.set_volume(p.volume + dy.signum() * 0.05, cx));
+                    cx.stop_propagation();
+                }
+            }));
+        let compact = self.video_box.get().0 < 710;
         let time_row = h_flex()
             .gap(px(4.))
             .items_center()
+            .when(self.watch_page, |bar| {
+                bar.child(self.render_play_button(playing, buffering, 0.68, cx)).when(!compact, |bar| {
+                    bar.child(self.overlay_focus.button(
+                        OVERLAY_NEXT,
+                        locked_icon("watch-next", MaterialIcon::SkipNext, t(Str::CdNext), cx).on_click(
+                            cx.listener(|view, _, _, cx| view.playback.update(cx, |player, cx| player.next(cx))),
+                        ),
+                        cx,
+                    ))
+                })
+            })
+            .child(sound)
             .child(time)
             .child(div().flex_1())
             .children(quality)
             .when_some(self.caption_button(glyph, hit, cx), |row, button| {
                 row.child(self.overlay_focus.wrap_for(OVERLAY_CAPTIONS, &self.caption_focus, button, cx))
             })
-            .when(self.landscape, |row| {
+            .when(self.watch_page && !compact && !video_only, |row| {
+                let speed = crate::speed_pitch::trimmed(self.playback.read(cx).effects.speed);
+                row.child(
+                    Button::new("watch-speed")
+                        .small()
+                        .rounded_full()
+                        .label(format!("{speed}×"))
+                        .tooltip("Speed and pitch (V)")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(NowPlayingEvent::OpenSpeedPitch))),
+                )
+            })
+            .when(self.watch_page && !video_only, |row| {
+                let label = if self.theatre { "Exit Theatre (T)" } else { "Theatre mode (T)" };
+                let toggle = sized_action_icon("watch-theatre", MaterialIcon::FitScreen, label, glyph, hit);
+                row.child(
+                    self.overlay_focus.button(
+                        OVERLAY_QUEUE,
+                        on_video(toggle, cx)
+                            .toggled(self.theatre)
+                            .on_click(cx.listener(|view, _, _, cx| view.toggle_queue(cx))),
+                        cx,
+                    ),
+                )
+            })
+            .when(self.landscape && !self.watch_page, |row| {
                 let queue = self.queue_shown;
                 let toggle = sized_action_icon(
                     "np-queue-toggle",
@@ -985,6 +1502,44 @@ impl NowPlaying {
             let (position, duration) = crate::ymix_live::live_shown(playback.position_ms, playback.duration_ms, cx);
             position as f32 / duration.max(1) as f32
         };
+        let bounds_capture = self.seek_bounds.clone();
+        let marks: Vec<_> = self
+            .marks
+            .iter()
+            .filter(|time| **time < duration)
+            .map(|time| *time as f32 / duration.max(1) as f32)
+            .collect();
+        let chapter_ticks: Vec<_> = self
+            .chapters
+            .iter()
+            .skip(1)
+            .filter(|(time, _)| *time < duration)
+            .map(|(time, _)| *time as f32 / duration.max(1) as f32)
+            .collect();
+        let preview =
+            self.seek_preview_time(duration).filter(|_| seekable && duration > 0 && !live_locked).map(|time| {
+                let fraction = time as f32 / duration as f32;
+                let image = self.preview_tile.as_ref().map(|(_, image)| image.clone());
+                let chapter = self.chapters.iter().rev().find(|(start, _)| *start <= time);
+                div()
+                    .absolute()
+                    .bottom(px(if self.watch_page { 26. } else { 29. + hit }))
+                    .left(relative(fraction.clamp(0., 1.)))
+                    .ml(px(-176. * fraction.clamp(0., 1.)))
+                    .w(px(176.))
+                    .overflow_hidden()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(black().opacity(0.9))
+                    .text_color(white())
+                    .text_xs()
+                    .when_some(image, |bubble, image| {
+                        bubble.child(img(image).w_full().h(px(90.)).rounded_sm().object_fit(ObjectFit::Contain))
+                    })
+                    .child(div().font_semibold().child(crate::mini_player::clock(time)))
+                    .when_some(chapter, |bubble, (_, label)| bubble.child(div().truncate().child(label.clone())))
+            });
         let seek = self
             .overlay_focus
             .slider(
@@ -1002,6 +1557,7 @@ impl NowPlaying {
                         ))
                         .child(
                             Slider::new(&self.seek)
+                                .when(self.watch_page, |slider| slider.bg(rgb(0xff2049)).text_color(rgb(0xff2049)))
                                 .h(px(20.))
                                 .accessibility_label(t(Str::A11yPlaybackPosition))
                                 .disabled(!seekable || duration <= 0 || live_locked),
@@ -1014,6 +1570,51 @@ impl NowPlaying {
                 },
                 cx,
             )
+            .relative()
+            .child(canvas(|_, _, _| {}, move |bounds, _, _, _| bounds_capture.set(Some(bounds))).absolute().inset_0())
+            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
+                if let Some(bounds) = view.seek_bounds.get() {
+                    let fraction = (f32::from(event.position.x - bounds.origin.x)
+                        / f32::from(bounds.size.width).max(1.))
+                    .clamp(0., 1.);
+                    if view.hover_seek.is_none_or(|old| (old - fraction).abs() > 0.001) {
+                        view.hover_seek = Some(fraction);
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                if !hovered && view.hover_seek.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        for fraction in marks {
+                            let x = bounds.left() + bounds.size.width * fraction;
+                            window.paint_quad(fill(
+                                Bounds::new(point(x, bounds.top() + px(2.)), size(px(3.), px(15.))),
+                                rgb(0xff3054),
+                            ));
+                        }
+                        for fraction in chapter_ticks {
+                            let x = bounds.left() + bounds.size.width * fraction;
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(x, bounds.top() + (bounds.size.height - px(7.)) / 2.),
+                                    size(px(1.), px(7.)),
+                                ),
+                                white().opacity(0.75),
+                            ));
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .children(preview)
             .block_mouse_except_scroll();
 
         let artist = self.artist_line(STOP_CHANNEL_OVERLAY, current, cx);
@@ -1071,10 +1672,45 @@ impl NowPlaying {
         div()
             .absolute()
             .inset_0()
-            .bg(black().opacity(0.24))
+            .bg(black().opacity(if self.watch_page { 0.02 } else { 0.24 }))
             .text_color(white())
-            .child(title)
-            .child(div().absolute().inset_0().flex().items_center().justify_center().child(transport))
+            .when(!self.watch_page || video_only, |layer| layer.child(title))
+            .when(self.watch_page && self.show_stats, |layer| {
+                let playback = self.playback.read(cx);
+                let (width, height) = self.video_box.get();
+                layer.child(
+                    div().absolute().top_3().left_3().px_3().py_2().rounded_md().bg(rgba(0x090a0fdd)).text_xs().child(
+                        format!(
+                            "{} × {} view   •   {:.1}s buffered   •   {}×",
+                            width,
+                            height,
+                            (playback.buffered_ms - playback.position_ms).max(0) as f32 / 1000.,
+                            crate::speed_pitch::trimmed(playback.effects.speed)
+                        ),
+                    ),
+                )
+            })
+            .when(self.watch_page && !self.marks.is_empty(), |layer| {
+                layer.child(
+                    div()
+                        .absolute()
+                        .top_3()
+                        .right_3()
+                        .rounded_full()
+                        .px_3()
+                        .py_1()
+                        .text_xs()
+                        .bg(rgba(0x16070dd9))
+                        .child(format!(
+                            "{}  •  {}",
+                            self.marks.len(),
+                            crate::mini_player::clock(*self.marks.last().unwrap_or(&0))
+                        )),
+                )
+            })
+            .when(!self.watch_page, |layer| {
+                layer.child(div().absolute().inset_0().flex().items_center().justify_center().child(transport))
+            })
             .child(
                 v_flex()
                     .absolute()
@@ -1083,8 +1719,16 @@ impl NowPlaying {
                     .right_0()
                     .px(px(11. * scale))
                     .pb(px(8. * scale))
-                    .child(time_row)
-                    .child(seek)
+                    .when(self.watch_page, |bar| {
+                        bar.pt_5().bg(linear_gradient(
+                            180.,
+                            linear_color_stop(rgba(0x00000000), 0.),
+                            linear_color_stop(rgba(0x000000cf), 1.),
+                        ))
+                    })
+                    .map(|bar| {
+                        if self.watch_page { bar.child(seek).child(time_row) } else { bar.child(time_row).child(seek) }
+                    })
                     .children(actions_row),
             )
     }
@@ -1505,7 +2149,1144 @@ impl NowPlaying {
             }))
     }
 
-    /// Close, then download · SponsorBlock · sleep · quality · ⋮ on the right.
+    fn update_chapters(&mut self, video_id: Option<&str>, cx: &mut Context<Self>) {
+        if self.chapter_video.as_deref() == video_id {
+            return;
+        }
+        self.chapter_video = video_id.map(str::to_owned);
+        self.description = None;
+        self.chapters.clear();
+        self.chapters_open = false;
+        self.hover_seek = None;
+        if self.watch_page {
+            return;
+        }
+        let Some(video_id) = self.chapter_video.clone() else { return };
+        let graph = cx.global::<AppGraph>();
+        let (engine, log) = (graph.engine(), graph.log.fork("watch-chapters"));
+        let request_id = video_id.clone();
+        let request = crate::graph::on_core(cx, async move { engine.video_details(&request_id, &log).await });
+        cx.spawn(async move |view, cx| {
+            let result = request.await;
+            view.update(cx, |view, cx| {
+                if view.chapter_video.as_deref() != Some(video_id.as_str()) {
+                    return;
+                }
+                match result {
+                    Some(Ok(details)) => {
+                        view.chapters = details.description.as_deref().map(parse_chapters).unwrap_or_default();
+                        view.description = details.description;
+                        cx.notify();
+                    }
+                    Some(Err(error)) => cx.global::<AppGraph>().log.warn("Watch chapters unavailable", Some(&error)),
+                    None => {}
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn watch_command(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let playback = self.playback.read(cx);
+        let position = playback.position_ms.max(0);
+        let seekable = playback.seekable && !playback.live && !crate::ymix_live::live_locked(cx);
+        match key {
+            "h" => cx.emit(NowPlayingEvent::Home),
+            "n" => self.show_stats = !self.show_stats,
+            "q" if !self.fullscreen => {
+                if f32::from(window.viewport_size().width) < 860. {
+                    self.compact_queue = !self.compact_queue;
+                    if self.compact_queue {
+                        self.watch_scroll.set_offset(point(px(0.), px(0.)));
+                    }
+                } else {
+                    self.queue_shown = self.theatre || !self.queue_shown;
+                }
+                self.theatre = false;
+            }
+            "s" if !playback.live => {
+                let mut effects = playback.effects;
+                effects.speed =
+                    [1., 1.25, 1.5, 1.75, 2.].into_iter().find(|speed| *speed > effects.speed + 0.001).unwrap_or(1.);
+                self.playback.update(cx, |player, cx| player.set_effects(effects, cx));
+            }
+            "b" if seekable => {
+                if let Some(index) = self.marks.iter().position(|mark| (*mark - position).abs() < 1000) {
+                    self.marks.remove(index);
+                } else {
+                    self.marks.push(position);
+                    self.marks.sort_unstable();
+                }
+            }
+            "g" if seekable => {
+                if let Some(mark) = self
+                    .marks
+                    .iter()
+                    .copied()
+                    .find(|mark| *mark > position + 500)
+                    .or_else(|| self.marks.first().copied())
+                {
+                    self.playback.update(cx, |player, cx| player.seek(mark, cx));
+                }
+            }
+            "[" | "]" if seekable && !self.chapters.is_empty() => {
+                let times = self.chapters.iter().map(|(time, _)| *time);
+                let target = if key == "[" {
+                    Some(times.rev().find(|time| *time < position - 2000).unwrap_or(0))
+                } else {
+                    times.into_iter().find(|time| *time > position + 250)
+                };
+                if let Some(time) = target {
+                    self.playback.update(cx, |player, cx| player.seek(time, cx));
+                }
+            }
+            "y" if seekable => {
+                if let Some(id) = playback.current().and_then(|item| item.video_id()) {
+                    copy_share_link(&format!("https://youtu.be/{id}?t={}", position / 1000), window, cx);
+                }
+            }
+            "p" if cfg!(target_os = "windows") && !self.fullscreen => cx.emit(NowPlayingEvent::FloatVideo),
+            "v" => cx.emit(NowPlayingEvent::OpenSpeedPitch),
+            "e" => cx.emit(NowPlayingEvent::OpenEqualizer),
+            "z" => crate::sleep_timer::SleepTimerDialog::open(self.playback.clone(), window, cx),
+            _ => return false,
+        }
+        self.show_controls(cx);
+        cx.notify();
+        true
+    }
+
+    fn watch_tools(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let player = self.playback.read(cx);
+        let seekable = player.seekable && !player.live && !crate::ymix_live::live_locked(cx);
+        let mut commands = vec![("v", "Speed and pitch"), ("e", "Equalizer"), ("z", "Sleep timer")];
+        commands.push(("n", "Playback stats"));
+        if !player.live {
+            commands.insert(0, ("s", "Cycle playback speed"));
+        }
+        if seekable {
+            commands.push(("y", "Copy link at current time"));
+            commands.push(("b", "Toggle time marker"));
+            if !self.marks.is_empty() {
+                commands.push(("g", "Jump to next marker"));
+            }
+            if !self.chapters.is_empty() {
+                commands.push(("[", "Previous chapter"));
+                commands.push(("]", "Next chapter"));
+            }
+        }
+        let view = cx.entity().downgrade();
+        let marks = self.marks.clone();
+        Button::new("watch-tools").small().rounded_full().label("Tools").dropdown_menu_with_anchor(
+            Anchor::TopRight,
+            move |mut menu, _, _| {
+                for &(key, title) in &commands {
+                    let target = view.clone();
+                    menu = menu.item(PopupMenuItem::new(format!("{}    {}", title, key.to_uppercase())).on_click(
+                        move |_, window, cx| {
+                            target.update(cx, |player, cx| player.watch_command(key, window, cx)).ok();
+                        },
+                    ));
+                }
+                if !marks.is_empty() {
+                    menu = menu.separator();
+                }
+                for &mark in &marks {
+                    let target = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("Marker   {}", crate::mini_player::clock(mark))).on_click(
+                            move |_, _, cx| {
+                                target
+                                    .update(cx, |view, cx| view.playback.update(cx, |player, cx| player.seek(mark, cx)))
+                                    .ok();
+                            },
+                        ),
+                    );
+                }
+                menu
+            },
+        )
+    }
+
+    fn fetch_lyrics(&mut self, item: QueueItem, online: bool, cx: &mut Context<Self>) {
+        let source = item.source.clone();
+        self.lyric_source = Some(source.clone());
+        self.verse_start.set(None);
+        self.lyrics = Lyrics::Loading;
+        self.lyric_shift = 0;
+        self.lyric_request += 1;
+        let request = self.lyric_request;
+        let load = crate::graph::on_core(cx, async move {
+            if !online {
+                let local = crate::timed_lyrics::sidecar(item.clone()).await;
+                if matches!(local, Lyrics::Timed(_)) || item.live {
+                    return local;
+                }
+            }
+            crate::timed_lyrics::online(item).await
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = load.await.unwrap_or(Lyrics::Failed);
+            weak.update(cx, |view, cx| {
+                if request == view.lyric_request && view.lyric_source.as_ref() == Some(&source) {
+                    view.lyrics = result;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_karaoke(&mut self, cx: &mut Context<Self>) {
+        self.karaoke = !self.karaoke;
+        crate::shell::persist_setting(cx, "music.karaoke", self.karaoke.to_string());
+        cx.notify();
+    }
+
+    fn lyric_panel(
+        &self,
+        item: &QueueItem,
+        height: f32,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let player = self.playback.read(cx);
+        let position = self.scrub_ms.unwrap_or(player.position_ms);
+        let mut column = v_flex().flex_1().min_h_0().justify_center().px_4().gap_2().text_color(white());
+        match &self.lyrics {
+            Lyrics::Loading => column = column.child("Looking for lyrics…"),
+            Lyrics::Timed(lines) => {
+                let now = position + self.lyric_shift;
+                let cursor = lines.partition_point(|line| line.at <= now);
+                let focus = cursor.saturating_sub(1);
+                let reduced = crate::reorder::reduce_motion(cx);
+                let font =
+                    (width * 0.055).clamp(22., if self.lyric_focus { 46. } else { 36. }).min((height * 0.072).max(21.));
+                let anchor = (height * 0.42).max(45.);
+                let measure = |line: &crate::timed_lyrics::Cue| {
+                    let units: f32 = line.text.chars().map(|ch| if ch.is_ascii() { 0.55 } else { 0.93 }).sum();
+                    let rows = (units * font / (width - 76.).max(120.)).ceil().clamp(1., 6.);
+                    (font * 1.27 * rows + font * 0.82, rows)
+                };
+                let start = focus.saturating_sub(9);
+                let mut y = anchor
+                    - measure(&lines[focus]).0 / 2.
+                    - lines[start..focus].iter().map(|line| measure(line).0).sum::<f32>();
+                let travel =
+                    if focus > 0 { (measure(&lines[focus - 1]).0 + measure(&lines[focus]).0) * 0.5 } else { 0. };
+                let last = self.verse_start.get();
+                if last.is_none_or(|(old, _, _)| old != cursor) {
+                    let advance =
+                        cursor > 1 && last.is_some_and(|(old, _, _)| old + 1 == cursor) && self.scrub_ms.is_none();
+                    self.verse_start.set(Some((cursor, Instant::now(), advance)));
+                }
+                let lift = match self.verse_start.get() {
+                    Some((_, start, true)) if !reduced && player.is_playing() && self.scrub_ms.is_none() => {
+                        let t = (start.elapsed().as_secs_f32() / 0.48).min(1.);
+                        if t < 1. {
+                            window.request_animation_frame();
+                        }
+                        (1. - t).powi(3)
+                    }
+                    _ => 0.,
+                };
+                y += travel * lift;
+                let mut verse = div().flex_1().min_h_0().w_full().relative().overflow_hidden();
+                for (index, line) in lines.iter().enumerate().skip(start).take(21) {
+                    let (size, rows) = measure(line);
+                    let offset = y;
+                    y += size;
+                    if y + travel < 0. || offset > height + 70. {
+                        continue;
+                    }
+                    let active = cursor == index + 1;
+                    let target = (line.at - self.lyric_shift).max(0);
+                    let label = if line.text.is_empty() { "•  •  •".to_string() } else { line.text.clone() };
+                    let mut marks = Vec::new();
+                    if active && self.karaoke {
+                        let end_at = lines.get(index + 1).map_or_else(
+                            || if player.duration_ms > line.at { player.duration_ms } else { line.at + 4000 },
+                            |cue| cue.at,
+                        );
+                        let end = line.lit_end(now, end_at);
+                        if end > 0 {
+                            marks.push((0..end, HighlightStyle { color: Some(white()), ..Default::default() }));
+                        }
+                    }
+                    let d = index.abs_diff(focus);
+                    let alpha = if active {
+                        if !self.karaoke || line.text.is_empty() { 1. } else { 0.42 }
+                    } else {
+                        match d {
+                            0 | 1 => 0.56,
+                            2 => 0.36,
+                            3 => 0.23,
+                            _ => 0.14,
+                        }
+                    };
+                    let alpha = if !active && index + 2 == cursor {
+                        alpha + (1. - alpha) * lift
+                    } else if active && !self.karaoke {
+                        1. - 0.44 * lift
+                    } else {
+                        alpha
+                    };
+                    let edge = ((height - offset - size * 0.6) / 40.)
+                        .clamp(0., 1.)
+                        .min(((offset + size * 0.6) / 40.).clamp(0., 1.));
+                    let row = div()
+                        .id(("lyric", index))
+                        .opacity(if active { 1. } else { edge })
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .cursor_pointer()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(px(offset))
+                        .h(px(size))
+                        .flex()
+                        .items_center()
+                        .px_3()
+                        .text_size(px(font))
+                        .line_height(px(font * 1.24))
+                        .font_bold()
+                        .text_color(white().opacity(alpha))
+                        .hover(|r| r.text_color(white()))
+                        .child(
+                            div()
+                                .w_full()
+                                .line_clamp(rows as usize)
+                                .child(StyledText::new(label).with_highlights(marks)),
+                        )
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.playback.update(cx, |player, cx| player.seek(target, cx))
+                        }));
+                    verse = verse.child(row);
+                }
+                let moving = verse;
+                column = column.child(moving).child(
+                    h_flex()
+                        .justify_center()
+                        .gap_2()
+                        .child(
+                            Button::new("verse-format")
+                                .small()
+                                .rounded_full()
+                                .ghost()
+                                .bg(rgba(0xffffff13))
+                                .label(if !self.karaoke {
+                                    "Line"
+                                } else if lines[focus].words.is_empty() {
+                                    "Karaoke ≈"
+                                } else {
+                                    "Karaoke"
+                                })
+                                .tooltip(if self.karaoke {
+                                    "Switch to full lines · W. ≈ means estimated word timing."
+                                } else {
+                                    "Light up each word · W"
+                                })
+                                .on_click(cx.listener(|v, _, _, cx| v.toggle_karaoke(cx))),
+                        )
+                        .child(
+                            Button::new("verse-focus")
+                                .ghost()
+                                .rounded_full()
+                                .small()
+                                .label(if self.lyric_focus { "Exit focus" } else { "Focus" })
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.lyric_focus = !view.lyric_focus;
+                                    view.music_tab = 1;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("verse-sync")
+                                .ghost()
+                                .rounded_full()
+                                .small()
+                                .label(if self.timing_open { "Done" } else { "Timing" })
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.timing_open = !view.timing_open;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+                if self.timing_open {
+                    column = column.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .justify_center()
+                            .child(Button::new("slower-words").small().rounded_full().label("− 0.25s").on_click(
+                                cx.listener(|view, _, _, cx| {
+                                    view.lyric_shift = (view.lyric_shift - 250).max(-15000);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                Button::new("reset-words")
+                                    .small()
+                                    .ghost()
+                                    .label(format!("{:+.2}s", self.lyric_shift as f32 / 1000.))
+                                    .tooltip("Reset sync")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.lyric_shift = 0;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(Button::new("faster-words").small().rounded_full().label("+ 0.25s").on_click(
+                                cx.listener(|view, _, _, cx| {
+                                    view.lyric_shift = (view.lyric_shift + 250).min(15000);
+                                    cx.notify();
+                                }),
+                            )),
+                    );
+                }
+            }
+            Lyrics::Plain(text) => {
+                column = column.child(div().text_xs().child("Plain lyrics · Timing unavailable")).child(
+                    div()
+                        .id("plain-lyrics")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .text_size(px(26.))
+                        .line_height(px(40.))
+                        .font_bold()
+                        .child(text.clone()),
+                )
+            }
+            state => {
+                let message = match state {
+                    Lyrics::Missing => "No matching lyrics found",
+                    Lyrics::Failed => "Lyrics service unavailable",
+                    _ => "Find lyrics for this track",
+                };
+                let (title, artist) = crate::timed_lyrics::query(item);
+                let track = item.clone();
+                column = column
+                    .child(Icon::new(MaterialIcon::LyricsOutlined).with_size(px(38.)).text_color(rgb(0xff5873)))
+                    .child(div().font_bold().text_xl().child(message))
+                    .child(div().text_sm().text_color(rgb(0xcfc3cc)).child(format!("{title}   ·   {artist}")))
+                    .when(!artist.is_empty(), |panel| {
+                        panel.child(
+                            h_flex().child(
+                                Button::new("fetch-words")
+                                    .rounded_full()
+                                    .label("Retry LRCLIB")
+                                    .tooltip("Send this title and artist to LRCLIB")
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.fetch_lyrics(track.clone(), true, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                    })
+                    .when(matches!(item.source, crate::playback::Source::Local(_)), |panel| {
+                        panel
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xc5bbc1))
+                                    .child("Offline lyrics • Place a matching .lrc beside your song, then reload."),
+                            )
+                            .child(h_flex().child(
+                                Button::new("reload-lrc").small().ghost().label("Reload local lyrics").on_click(
+                                    cx.listener(|view, _, _, cx| {
+                                        view.lyric_source = None;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                    });
+            }
+        }
+        column.into_any_element()
+    }
+
+    fn listening_room(
+        &mut self,
+        item: &QueueItem,
+        top: AnyElement,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.lyric_source.as_ref() != Some(&item.source) {
+            self.fetch_lyrics(item.clone(), false, cx);
+        }
+        let split = width >= 770.
+            && height >= 500.
+            && !(self.lyric_focus && self.music_tab == 1 && matches!(self.lyrics, Lyrics::Timed(_)));
+        let expanded = split || self.music_tab == 0;
+        let controls_height = if split { 205. } else { 165. };
+        let side = if split { (width * 0.49).clamp(350., 780.) } else { width };
+        let space =
+            (height - controls_height - 100.).min(width - side * if split { 1. } else { 0. } - 70.).clamp(80., 460.);
+        let player = self.playback.read(cx);
+        let (duration, position) = (player.duration_ms, self.scrub_ms.unwrap_or(player.position_ms));
+        let (shuffle, repeat) = (player.nav.shuffle, player.nav.loop_mode);
+        let (playing, waiting, volume) = (player.is_playing(), player.is_buffering_or_loading(), player.volume);
+        let volume_label = format!("Volume {}%", (volume * 100.).round() as i32);
+        let queue_len = player.queue.len();
+        let video = item.video_id().is_some();
+        let seek = Slider::new(&self.seek)
+            .h(px(22.))
+            .bg(rgb(0xff2049))
+            .text_color(rgb(0xff2049))
+            .disabled(!player.seekable || duration <= 0)
+            .accessibility_label(t(Str::A11yPlaybackPosition));
+        let sound = Slider::new(&self.volume).bg(white()).text_color(white()).accessibility_label(volume_label.clone());
+        let cover = div()
+            .size(px(space))
+            .rounded(px(24.))
+            .overflow_hidden()
+            .bg(linear_gradient(130., linear_color_stop(rgb(0xea123e), 0.), linear_color_stop(rgb(0x200a18), 1.)))
+            .flex()
+            .justify_center()
+            .items_center()
+            .map(|frame| {
+                if let Some(url) = item.thumb(720).or_else(|| item.display_thumbnail_url()) {
+                    frame.child(
+                        async_image_of(Some(art_request_sources(&url)))
+                            .size_full()
+                            .rounded(px(24.))
+                            .object_fit(ObjectFit::Cover),
+                    )
+                } else {
+                    frame.child(Icon::new(MaterialIcon::MusicNote).with_size(px(space * 0.37)).text_color(white()))
+                }
+            });
+        let tabs = h_flex().items_center().justify_center().gap_2().py_2().children(
+            [(0, "Cover".to_owned()), (1, "Lyrics".to_owned()), (2, format!("Queue  {queue_len}"))]
+                .into_iter()
+                .filter(|(index, _)| !split || *index != 0)
+                .map(|(index, title)| {
+                    let selected = self.music_tab == index || (split && self.music_tab == 0 && index == 1);
+                    let button = Button::new(("music-panel", index))
+                        .ghost()
+                        .rounded_full()
+                        .child(
+                            div()
+                                .px_3()
+                                .font_semibold()
+                                .text_color(if selected { white() } else { white().opacity(0.6) })
+                                .child(title),
+                        )
+                        .when(selected, |b| b.bg(rgba(0xffffff20)));
+                    button.on_click(cx.listener(move |view, _, _, cx| {
+                        view.music_tab = index;
+                        if index == 1 && matches!(view.lyrics, Lyrics::Failed | Lyrics::Missing | Lyrics::Idle) {
+                            view.lyric_source = None;
+                        }
+                        cx.notify();
+                    }))
+                }),
+        );
+        let transport = h_flex()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(
+                sized_action_icon("music-shuffle", MaterialIcon::Shuffle, "Shuffle", 21., 34.)
+                    .toggled(shuffle)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.playback.update(cx, |player, cx| player.set_shuffle(!shuffle, cx))
+                    })),
+            )
+            .child(
+                sized_action_icon("music-previous", MaterialIcon::SkipPrevious, "Previous", 28., 38.)
+                    .on_click(cx.listener(|view, _, _, cx| view.playback.update(cx, |player, cx| player.previous(cx)))),
+            )
+            .child(self.render_play_button(playing, waiting, 0.94, cx))
+            .child(
+                sized_action_icon("music-next-track", MaterialIcon::SkipNext, "Next", 28., 38.)
+                    .on_click(cx.listener(|view, _, _, cx| view.playback.update(cx, |player, cx| player.next(cx)))),
+            )
+            .child(
+                sized_action_icon(
+                    "music-repeat",
+                    if repeat == LoopMode::One { MaterialIcon::RepeatOne } else { MaterialIcon::Repeat },
+                    match repeat {
+                        LoopMode::None => "Repeat off",
+                        LoopMode::One => "Repeat track",
+                        LoopMode::All => "Repeat queue",
+                    },
+                    21.,
+                    34.,
+                )
+                .toggled(repeat != LoopMode::None)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.playback.update(cx, |player, cx| player.set_loop_mode(repeat.cycled(), cx))
+                })),
+            );
+        let footer = v_flex()
+            .w_full()
+            .px_5()
+            .pb_3()
+            .gap_1()
+            .child(div().text_lg().font_bold().truncate().child(item.title.clone()))
+            .child(div().text_sm().truncate().text_color(rgb(0xd7bac7)).child(item.artist.clone().unwrap_or_default()))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .text_xs()
+                    .child(crate::mini_player::clock(position))
+                    .child(div().flex_1().child(seek))
+                    .child(crate::mini_player::clock(duration)),
+            )
+            .child(transport)
+            .when(height >= 545., |panel| {
+                panel.child(
+                    h_flex()
+                        .justify_center()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            sized_action_icon(
+                                "music-sound",
+                                if volume > 0. { MaterialIcon::VolumeUp } else { MaterialIcon::VolumeOff },
+                                volume_label,
+                                19.,
+                                32.,
+                            )
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.playback.update(cx, |player, cx| player.toggle_mute(cx))
+                            })),
+                        )
+                        .child(div().w(px(105.)).child(sound))
+                        .child(
+                            sized_action_icon("music-eq", MaterialIcon::Tune, "Equalizer", 19., 32.)
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(NowPlayingEvent::OpenEqualizer))),
+                        )
+                        .when(video, |row| {
+                            row.child(Button::new("music-video").small().rounded_full().label("Video").on_click(
+                                cx.listener(|view, _, _, cx| {
+                                    view.playback.update(cx, |player, cx| player.set_video(true, cx))
+                                }),
+                            ))
+                        }),
+                )
+            });
+        let content = if self.music_tab == 2 {
+            self.cached_part(PanePart::Queue { large: false }, window, cx)
+        } else {
+            self.lyric_panel(
+                item,
+                (if split { height - 175. } else { height - 340. }) - if self.timing_open { 36. } else { 0. },
+                if split { side } else { width.min(1000.) },
+                window,
+                cx,
+            )
+        };
+        let art = v_flex().flex_1().min_h_0().items_center().justify_center().child(cover);
+        let body = if split {
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .px_5()
+                .pb_4()
+                .gap_4()
+                .child(v_flex().flex_1().min_w_0().h_full().child(art).child(footer))
+                .child(
+                    v_flex()
+                        .w(px(side))
+                        .h_full()
+                        .rounded(px(24.))
+                        .py_3()
+                        .when(self.music_tab == 2, |panel| panel.bg(rgba(0x100c13cb)))
+                        .child(tabs)
+                        .child(content),
+                )
+                .into_any_element()
+        } else {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .child(tabs)
+                .child(if expanded {
+                    art.into_any_element()
+                } else {
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .justify_center()
+                        .child(v_flex().w_full().max_w(px(1000.)).h_full().child(content))
+                        .into_any_element()
+                })
+                .child(footer)
+                .into_any_element()
+        };
+        v_flex()
+            .size_full()
+            .text_color(white())
+            .bg(linear_gradient(132., linear_color_stop(rgb(0x831530), 0.), linear_color_stop(rgb(0x100b18), 0.88)))
+            .child(top)
+            .child(body)
+            .into_any_element()
+    }
+
+    pub fn in_shorts(&self, cx: &App) -> bool {
+        let p = self.playback.read(cx);
+        p.video
+            && !self.short_ids.is_empty()
+            && p.queue.len() == self.short_ids.len()
+            && self.short_ids.get(p.index).map(String::as_str) == p.current().and_then(|i| i.video_id())
+    }
+
+    pub fn step_short(&mut self, next: bool, cx: &mut Context<Self>) {
+        self.playback.update(cx, |p, cx| {
+            let len = p.queue.len();
+            if len > 1 {
+                p.jump_to((p.index + if next { 1 } else { len - 1 }) % len, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    fn short_view(
+        &mut self,
+        current: &QueueItem,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.playback.read(cx);
+        let (playing, muted) = (p.is_playing(), p.volume == 0.);
+        let count = format!("{} / {}", p.index + 1, p.queue.len());
+        let clock = if p.duration_ms > 0 {
+            format!("{} / {}", crate::mini_player::clock(p.position_ms), crate::mini_player::clock(p.duration_ms))
+        } else {
+            crate::mini_player::clock(p.position_ms)
+        };
+        let compact = height < 690.;
+        let rail_w = if width < 550. { 62. } else { 86. };
+        let w = ((height - if compact { 182. } else { 220. }) * 9. / 16.).min(width - rail_w - 14.).max(110.);
+        let h = w * 16. / 9.;
+        let seek = Slider::new(&self.seek)
+            .h(px(14.))
+            .bg(rgb(0xff2447))
+            .text_color(rgb(0xff2447))
+            .disabled(!p.seekable)
+            .accessibility_label(t(Str::A11yPlaybackPosition));
+        let video = self.render_video(current, true, window, cx);
+        let id = current.video_id().unwrap_or_default().to_owned();
+        let hit = if compact { 36. } else { 46. };
+        let icon = |key, label, glyph| {
+            sized_action_icon(key, glyph, label, if compact { 19. } else { 22. }, hit).bg(rgba(0xffffff13))
+        };
+        let rail = v_flex()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .h_full()
+            .child(
+                icon("short-prev", "Previous Short · ↑", MaterialIcon::KeyboardArrowUp)
+                    .on_click(cx.listener(|v, _, _, cx| v.step_short(false, cx))),
+            )
+            .child(
+                icon("short-next", "Next Short · ↓", MaterialIcon::KeyboardArrowDown)
+                    .on_click(cx.listener(|v, _, _, cx| v.step_short(true, cx))),
+            )
+            .child(div().w(px(24.)).my_2().h(px(1.)).bg(rgba(0xffffff29)))
+            .child(
+                icon("short-sound", "Mute · M", if muted { MaterialIcon::VolumeOff } else { MaterialIcon::VolumeUp })
+                    .on_click(cx.listener(|v, _, _, cx| v.playback.update(cx, |p, cx| p.toggle_mute(cx)))),
+            )
+            .child(icon("short-link", "Copy Shorts link", MaterialIcon::ShareOutlined).on_click(cx.listener(
+                move |_, _, window, cx| copy_share_link(&format!("https://youtube.com/shorts/{id}"), window, cx),
+            )))
+            .child(icon("short-watch", "Open Watch and comments", MaterialIcon::OndemandVideoOutlined).on_click(
+                cx.listener(|v, _, _, cx| {
+                    v.short_ids.clear();
+                    cx.notify();
+                }),
+            ))
+            .when(!compact, |bar| bar.child(div().text_xs().text_color(rgb(0xc8bfc5)).child("Watch")));
+        let bg = rgb(0x09090d);
+        let by = current.artist.clone().filter(|by| !by.trim().is_empty()).unwrap_or_else(|| "YouTube Shorts".into());
+        let title = current.title.clone();
+        let cap = h_flex()
+            .w(px(w + rail_w))
+            .items_center()
+            .gap_2()
+            .child(
+                sized_action_icon("short-home", MaterialIcon::ArrowBack, "Return home", 20., 34.)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(NowPlayingEvent::Home))),
+            )
+            .child(div().font_bold().text_lg().child("Shorts"))
+            .child(div().flex_1())
+            .child(div().text_sm().text_color(rgb(0xd3c8cf)).child(count))
+            .child(div().w(px(rail_w - 10.)));
+        let footer = v_flex()
+            .w(px(w))
+            .gap_1()
+            .child(seek)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        sized_action_icon(
+                            "short-play",
+                            if playing { MaterialIcon::Pause } else { MaterialIcon::PlayArrow },
+                            "Play or pause",
+                            18.,
+                            32.,
+                        )
+                        .bg(rgb(0xff224a))
+                        .on_click(cx.listener(|v, _, _, cx| v.playback.update(cx, |p, cx| p.toggle(cx)))),
+                    )
+                    .child(div().flex_1().min_w_0().text_sm().font_semibold().truncate().child(by))
+                    .child(div().text_xs().text_color(rgb(0xdbcfd6)).child(clock)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .font_medium()
+                    .line_clamp(if compact { 1 } else { 2 })
+                    .text_size(px(if compact { 13. } else { 15. }))
+                    .line_height(px(19.))
+                    .child(title),
+            );
+        let index = self.playback.read(cx).index;
+        if self.clip_start.is_none_or(|(old, _)| old != index) {
+            self.clip_start = Some((index, Instant::now()));
+        }
+        let fade = if crate::reorder::reduce_motion(cx) {
+            0.
+        } else {
+            self.clip_start.map_or(0., |(_, start)| (1. - start.elapsed().as_secs_f32() / 0.32).max(0.))
+        };
+        if fade > 0. {
+            window.request_animation_frame();
+        }
+        let footer = footer.relative().top(px(12. * fade.powi(3))).opacity(1. - 0.55 * fade);
+        // Keep the native portrait surface clear of opaque GPUI backgrounds.
+        v_flex()
+            .size_full()
+            .text_color(white())
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_center()
+                    .h(px(if compact { 40. } else { 50. }))
+                    .bg(bg)
+                    .flex_shrink_0()
+                    .child(cap),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(h))
+                    .flex_shrink_0()
+                    .child(div().flex_1().h_full().bg(bg))
+                    .child(div().w(px(w)).h_full().overflow_hidden().child(video))
+                    .child(h_flex().w(px(rail_w)).h_full().bg(bg).justify_center().child(rail))
+                    .child(div().flex_1().h_full().bg(bg)),
+            )
+            .child(v_flex().w_full().flex_1().bg(bg).items_center().pr(px(rail_w)).child(footer))
+            .on_scroll(cx.listener(|v, e: &ScrollEvent, window, cx| {
+                let y = f32::from(e.delta.pixel_delta(window.line_height()).y);
+                if y.abs() > 3. && v.short_scroll.is_none_or(|last| last.elapsed() > Duration::from_millis(400)) {
+                    v.short_scroll = Some(Instant::now());
+                    v.step_short(y < 0., cx);
+                }
+                cx.stop_propagation();
+            }))
+            .into_any_element()
+    }
+
+    fn watch_layout(
+        &mut self,
+        current: &QueueItem,
+        top_bar: AnyElement,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let wide = width >= 860.;
+        if wide {
+            self.compact_queue = false;
+        }
+        let rail = wide && !self.theatre && self.queue_shown;
+        let pane = (width * 0.315).clamp(316., 470.);
+        let gutter = if self.theatre {
+            0.
+        } else if wide {
+            16.
+        } else {
+            8.
+        };
+        let stage_width = width - if rail { pane } else { 0. } - 2. * gutter;
+        self.stage_height = (stage_width * 9. / 16.).min((height - if self.theatre { 66. } else { 170. }).max(190.));
+        if self.compact_queue {
+            self.stage_height = self.stage_height.min((height - 265.).max(145.));
+        }
+        let video = self.render_video(current, true, window, cx);
+        let menu = sized_action_icon("watch-menu", MaterialIcon::Menu, t(Str::CdMenu), ICON, HIT)
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(NowPlayingEvent::Menu)));
+        let home = Button::new("watch-home")
+            .ghost()
+            .rounded_full()
+            .tooltip("YMusic Home")
+            .accessibility_label("YMusic Home")
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .w(px(32.))
+                            .h(px(23.))
+                            .rounded(px(7.))
+                            .bg(rgb(0xfa173d))
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(MaterialIcon::PlayArrow).with_size(px(19.)).text_color(white())),
+                    )
+                    .when(width >= 690., |mark| mark.child(div().text_lg().font_bold().child("YMusic"))),
+            )
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(NowPlayingEvent::Home)));
+        let search = Button::new("watch-search")
+            .rounded_full()
+            .w(px((width - 610.).clamp(48., 600.)))
+            .icon(MaterialIcon::Search)
+            .when(width >= 780., |button| button.label(t(Str::SearchYoutube)))
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(NowPlayingEvent::Search)));
+        let header = h_flex()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(56.))
+            .px_2()
+            .items_center()
+            .bg(linear_gradient(110., linear_color_stop(rgb(0x360b16), 0.), linear_color_stop(rgb(0x0c0c10), 0.58)))
+            .text_color(white())
+            .child(menu)
+            .child(home)
+            .when(width >= 470., |bar| {
+                bar.child(
+                    sized_action_icon("watch-rail", MaterialIcon::QueueMusicOutlined, "Toggle queue (Q)", 19., 34.)
+                        .toggled(rail || self.compact_queue)
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.watch_command("q", window, cx);
+                        })),
+                )
+            })
+            .when(width >= 500., |bar| bar.child(div().flex_1()).child(self.bar_focus.button(STOP_SEARCH, search, cx)))
+            .child(div().flex_1())
+            .when(width >= 1020. && self.watch_scroll.offset().y < px(-60.), |bar| {
+                bar.child(Button::new("back-video").small().rounded_full().label("Back to video").on_click(
+                    cx.listener(|view, _, window, cx| {
+                        view.watch_scroll.set_offset(point(px(0.), px(0.)));
+                        view.take_focus(window, cx);
+                    }),
+                ))
+            })
+            .when(width >= 560., |bar| bar.child(self.watch_tools(cx)))
+            .child(div().w(px(260f32.min((width - 140.).max(170.)))).child(top_bar));
+        let stage = h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .h(px(self.stage_height))
+            .child(div().w(px(gutter)).h_full().bg(theme.background))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .rounded(px(if self.theatre { 0. } else { 12. }))
+                    .child(video),
+            )
+            .child(div().w(px(gutter)).h_full().bg(theme.background));
+        if self.compact_queue {
+            let queue = self.cached_part(PanePart::Queue { large: width >= 500. }, window, cx);
+            return v_flex()
+                .size_full()
+                .child(header)
+                .child(stage)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .bg(theme.background)
+                        .child(
+                            h_flex().px_3().pt_2().child(
+                                Button::new("watch-close-queue")
+                                    .small()
+                                    .rounded_full()
+                                    .label("Description and comments")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.compact_queue = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                        .child(queue),
+                )
+                .into_any_element();
+        }
+        let info = self.watch_info(current, cx);
+        let article = v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .bg(theme.background)
+            .child(info)
+            .when_some(self.discussion.as_ref(), |column, panel| column.child(panel.view.clone()));
+        let main = v_flex()
+            .id("watch-page")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.watch_scroll)
+            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+            .child(stage)
+            .child(article)
+            .child(div().w_full().flex_grow(1.).bg(theme.background));
+        let body = h_flex().flex_1().min_h_0().w_full().child(main).when(rail, |row| {
+            let queue = self.cached_part(PanePart::Queue { large: pane >= 370. }, window, cx);
+            row.child(v_flex().w(px(pane)).flex_shrink_0().h_full().bg(theme.background).child(queue))
+        });
+        v_flex().size_full().child(header).child(body).into_any_element()
+    }
+
+    fn watch_info(&self, current: &QueueItem, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let artist = (!self.watch_page).then(|| self.artist_line(STOP_CHANNEL, current, cx)).flatten();
+        let info = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .child(heading("watch-title", 1, current.title.clone()).text_lg().font_bold().line_clamp(2))
+            .when_some(artist, |column, artist| column.child(artist.text_sm().text_color(theme.muted_foreground)));
+        let mut row = h_flex().px_4().py_3().gap_2().items_center().flex_wrap().child(info.min_w(px(210.)));
+        let player = self.playback.read(cx);
+        if player.seekable && !player.live && player.duration_ms > 0 && !crate::ymix_live::live_locked(cx) {
+            let label = match player.repeat_range {
+                None => "A–B".to_owned(),
+                Some((start, None)) => format!("A {} · B?", crate::mini_player::clock(start)),
+                Some((start, Some(end))) => {
+                    format!("{}–{} ×", crate::mini_player::clock(start), crate::mini_player::clock(end))
+                }
+            };
+            row = row.child(self.bar_focus.button(
+                STOP_RANGE,
+                Button::new("watch-loop").small().label(label).tooltip("A–B · R").on_click(
+                    cx.listener(|view, _, _, cx| view.playback.update(cx, |player, cx| player.mark_range(cx))),
+                ),
+                cx,
+            ));
+        }
+        if let Some(id) = current.video_id() {
+            if !self.watch_page {
+                let id = id.to_owned();
+                let details = self.bar_focus.button(
+                    STOP_DETAILS,
+                    sized_action_icon("watch-info", MaterialIcon::InfoOutlined, t(Str::MenuDetailsComments), ICON, HIT)
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(NowPlayingEvent::Details(id.clone())))),
+                    cx,
+                );
+                row = row.child(details);
+                if let Some(link) = share_link(current) {
+                    row = row.child(
+                        self.bar_focus.button(
+                            STOP_SHARE,
+                            sized_action_icon("watch-copy", MaterialIcon::ShareOutlined, t(Str::CdShare), ICON, HIT)
+                                .on_click(move |_, window, cx| copy_share_link(&link, window, cx)),
+                            cx,
+                        ),
+                    );
+                }
+            }
+            row = row.child(
+                self.bar_focus.button(
+                    STOP_AUDIO,
+                    sized_action_icon(
+                        "watch-mode",
+                        MaterialIcon::OndemandVideoOutlined,
+                        t(Str::A11yKindVideo),
+                        ICON,
+                        HIT,
+                    )
+                    .toggled(self.playback.read(cx).video)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.playback.update(cx, |player, cx| player.set_video(!player.video, cx));
+                    })),
+                    cx,
+                ),
+            );
+        }
+        if cfg!(target_os = "windows") && self.playback.read(cx).video {
+            row = row.child(
+                Button::new("watch-floating")
+                    .small()
+                    .label("PiP")
+                    .tooltip("Picture-in-picture")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(NowPlayingEvent::FloatVideo))),
+            );
+        }
+        if !self.chapters.is_empty() {
+            row = row.child(Button::new("watch-chapters").small().label("Chapters").on_click(cx.listener(
+                |view, _, _, cx| {
+                    view.chapters_open = !view.chapters_open;
+                    cx.notify();
+                },
+            )));
+        }
+        v_flex()
+            .child(row)
+            .when(!self.chapters_open && !self.watch_page, |panel| {
+                panel.when_some(
+                    self.description.as_deref().and_then(|description| {
+                        description
+                            .lines()
+                            .find(|line| !line.trim().is_empty() && line.trim() != current.title.as_str())
+                    }),
+                    |panel, line| {
+                        panel.child(
+                            div()
+                                .mx_4()
+                                .mb_3()
+                                .p_2()
+                                .rounded_md()
+                                .bg(theme.secondary)
+                                .text_sm()
+                                .truncate()
+                                .child(line.to_owned()),
+                        )
+                    },
+                )
+            })
+            .when(self.chapters_open, |panel| {
+                panel.child(
+                    v_flex().id("watch-chapter-list").max_h(px(126.)).overflow_y_scroll().px_4().pb_2().children(
+                        self.chapters.iter().enumerate().map(|(index, (time, title))| {
+                            let time = *time;
+                            Button::new(("chapter", index))
+                                .ghost()
+                                .label(format!("{}  {}", crate::mini_player::clock(time), title))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.playback.update(cx, |player, cx| player.seek(time, cx))
+                                }))
+                        }),
+                    ),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_top_bar(&self, current: &QueueItem, cx: &mut Context<Self>) -> AnyElement {
         let target = download_target(current);
         let sleep = self.bar_focus.button(STOP_SLEEP, self.sleep_button("np-sleep", ICON, HIT, false, cx), cx);
@@ -1707,7 +3488,9 @@ impl NowPlaying {
             .map(|header| match live_title {
                 Some(title) => header.child(title),
                 None => header
-                    .child(heading("np-up-next", 2, t(Str::UpNext)).font_semibold())
+                    .when(self.watch_page || playback.current().and_then(|item| item.video_id()).is_none(), |header| {
+                        header.child(heading("np-up-next", 2, t(Str::UpNext)).font_semibold())
+                    })
                     .child(div().text_sm().text_color(theme.muted_foreground).child(position)),
             })
             .when(locate && self.live_room.is_none(), |header| {
@@ -1953,7 +3736,13 @@ impl NowPlaying {
         let playback = self.playback.read(cx);
         let (queue, index) = (playback.queue.clone(), playback.index);
         let theme = cx.theme().clone();
-        let thumb = if large { 60. } else { 48. };
+        let thumb = if self.watch_page && large {
+            88.
+        } else if large {
+            76.
+        } else {
+            54.
+        };
         let lifted = self.reorder.lifted();
         self.queue_focus.set_entry((index < queue.len()).then_some(index), cx);
         let stops = self.queue_focus.list_stops(0..queue.len(), window, cx);
@@ -2013,7 +3802,8 @@ impl NowPlaying {
                         .child(handle)
                         .child(
                             div()
-                                .size(px(thumb))
+                                .h(px(thumb))
+                                .w(px(if item.video_id().is_some() { thumb * 16. / 9. } else { thumb }))
                                 .flex_shrink_0()
                                 .rounded(px(6.))
                                 .overflow_hidden()
@@ -2034,7 +3824,7 @@ impl NowPlaying {
                                 .child(
                                     div()
                                         .text_sm()
-                                        .truncate()
+                                        .line_clamp(2)
                                         .font_semibold()
                                         .when(active, |text| text.text_color(theme.primary))
                                         .child(item.title.clone()),
@@ -2197,6 +3987,23 @@ impl Render for NowPlaying {
             }
         }
         let Some(current) = self.playback.read(cx).current().cloned() else { return div().into_any_element() };
+        let watch = current.video_id().is_some() && self.playback.read(cx).video && self.live_room.is_none();
+        if watch != self.watch_page
+            || self.discussion.as_ref().is_some_and(|panel| Some(panel.video_id.as_str()) != current.video_id())
+        {
+            self.marks.clear();
+            self.picture_click = None;
+            self.compact_queue = false;
+            self.watch_scroll = ScrollHandle::new();
+            self.watch_page = watch;
+            self.chapter_video = None;
+            self.queue_shown = true;
+            self.discussion = None;
+        }
+        self.update_chapters(current.video_id(), cx);
+        if watch && !self.in_shorts(cx) && self.discussion.is_none() {
+            self.set_discussion(true, window, cx);
+        }
         let viewport = window.viewport_size();
         let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
         self.landscape = width > height && width >= 640.;
@@ -2204,22 +4011,63 @@ impl Render for NowPlaying {
             self.video_fill = false;
         }
         if self.video_only() {
-            return div()
-                .size_full()
-                .capture_key_down(cx.listener(Self::key_shows_controls))
-                .child(self.render_video(&current, true, cx))
-                .into_any_element();
+            return div().size_full().child(self.render_video(&current, true, window, cx)).into_any_element();
+        }
+        if watch && self.in_shorts(cx) {
+            return self.short_view(&current, width, height, window, cx);
         }
         let theme = cx.theme().clone();
         let top_bar = self.cached_part(PanePart::TopBar, window, cx);
+        if watch {
+            return self.watch_layout(&current, top_bar, width, height, window, cx);
+        }
+        if self.live_room.is_none() && self.shows_audio_only(cx) {
+            return self.listening_room(&current, top_bar, width, height, window, cx);
+        }
         if self.landscape {
+            let show_info = width >= 830. && height >= 480.;
             let pane = (0.3 * width).clamp(320., 480.).min(width / 2.);
             let queue = self.cached_part(PanePart::Queue { large: pane >= 380. }, window, cx);
-            let video = self.render_video(&current, true, cx);
+            let video = self.render_video(&current, true, window, cx);
+            let video_height = ((width - pane - 24.) * 9. / 16.).min((height - 186.).max(200.));
             return h_flex()
                 .size_full()
-                .capture_key_down(cx.listener(Self::key_shows_controls))
-                .child(div().flex_1().min_w_0().h_full().child(video))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .when(show_info, |column| {
+                            let search = Button::new("watch-search")
+                                .rounded_full()
+                                .w(px((width - pane) * 0.64))
+                                .icon(MaterialIcon::Search)
+                                .label(t(Str::SearchYoutube))
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(NowPlayingEvent::Search)));
+                            column.child(
+                                h_flex()
+                                    .h(px(56.))
+                                    .bg(theme.background)
+                                    .items_center()
+                                    .justify_center()
+                                    .child(self.bar_focus.button(STOP_SEARCH, search, cx)),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .min_h_0()
+                                .when(!show_info, |frame| frame.flex_1())
+                                .when(show_info, |frame| {
+                                    frame.h(px(video_height)).child(div().w(px(12.)).h_full().bg(theme.background))
+                                })
+                                .child(div().flex_1().min_w_0().h_full().child(video))
+                                .when(show_info, |frame| frame.child(div().w(px(12.)).h_full().bg(theme.background))),
+                        )
+                        .when(show_info, |column| {
+                            column.child(div().bg(theme.background).child(self.watch_info(&current, cx)))
+                        })
+                        .when(show_info, |column| column.child(div().flex_1().bg(theme.background))),
+                )
                 .child(
                     v_flex()
                         .w(px(pane))
@@ -2229,16 +4077,21 @@ impl Render for NowPlaying {
                         .border_l_1()
                         .border_color(theme.border)
                         .child(top_bar)
-                        .child(queue),
+                        .when(current.video_id().is_some(), |panel| panel.child(self.discussion_tabs(cx)))
+                        .child(
+                            self.discussion
+                                .as_ref()
+                                .map(|panel| panel.view.clone().into_any_element())
+                                .unwrap_or(queue),
+                        ),
                 )
                 .into_any_element();
         }
-        let video = self.render_video(&current, false, cx);
+        let video = self.render_video(&current, false, window, cx);
         let queue = self.cached_part(PanePart::Queue { large: false }, window, cx);
         let artist = self.artist_line(STOP_CHANNEL, &current, cx);
         v_flex()
             .size_full()
-            .capture_key_down(cx.listener(Self::key_shows_controls))
             .child(div().bg(theme.background).child(top_bar))
             .child(video)
             .child(
@@ -2257,7 +4110,10 @@ impl Render for NowPlaying {
                                 column.child(artist.pt_1().text_sm().text_color(theme.muted_foreground))
                             }),
                     )
-                    .child(queue),
+                    .when(current.video_id().is_some(), |panel| panel.child(self.discussion_tabs(cx)))
+                    .child(
+                        self.discussion.as_ref().map(|panel| panel.view.clone().into_any_element()).unwrap_or(queue),
+                    ),
             )
             .into_any_element()
     }
@@ -2267,4 +4123,43 @@ impl Render for NowPlaying {
 /// not been laid out.
 fn playing_row_off_screen(rows: &LazyRows, index: usize, queue_len: usize, window: &Window) -> bool {
     index < queue_len && rows.visible_rows(window).is_some_and(|visible| !visible.contains(&index))
+}
+
+fn parse_chapters(description: &str) -> Vec<(i64, String)> {
+    let mut chapters = Vec::new();
+    for line in description.lines() {
+        let line = line.trim().trim_start_matches(['–', '-', '•']).trim_start();
+        let Some((stamp, title)) = line.split_once(char::is_whitespace) else { continue };
+        let title =
+            title.trim_matches(|character: char| character.is_whitespace() || matches!(character, '-' | '–' | '—'));
+        if title.is_empty() {
+            continue;
+        }
+        let stamp = stamp.trim_matches(['(', ')', '[', ']']);
+        let mut fields = stamp.split(':').rev();
+        let (Some(seconds), Some(minutes)) = (
+            fields.next().and_then(|field| field.parse::<i64>().ok()),
+            fields.next().and_then(|field| field.parse::<i64>().ok()),
+        ) else {
+            continue;
+        };
+        let time = match fields.next() {
+            None if (0..60).contains(&seconds) && (0..=999).contains(&minutes) => minutes * 60 + seconds,
+            Some(hours) if fields.next().is_none() && (0..60).contains(&seconds) && (0..60).contains(&minutes) => {
+                let Ok(hours) = hours.parse::<i64>() else { continue };
+                if !(0..=999).contains(&hours) {
+                    continue;
+                }
+                hours * 3600 + minutes * 60 + seconds
+            }
+            _ => continue,
+        } * 1000;
+        if chapters.last().is_none_or(|(previous, _)| time > *previous) {
+            chapters.push((time, title.to_owned()));
+        }
+    }
+    if chapters.len() < 2 || chapters.first().is_none_or(|(time, _)| *time != 0) {
+        chapters.clear();
+    }
+    chapters
 }

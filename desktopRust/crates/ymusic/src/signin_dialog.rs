@@ -72,11 +72,19 @@ impl EventEmitter<SignInEvent> for SignInView {}
 impl SignInView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let paste = cx.new(|cx| TextareaState::new(window, cx).placeholder(t(Str::SigninPasteEmpty)));
-        let guest = cx.global::<AppGraph>().guest;
+        let graph = cx.global::<AppGraph>();
+        let guest = graph.guest;
+        let relay_available = graph.remote.has_service();
         let mut view = Self {
-            link: if guest { Link::Unavailable } else { Link::Starting },
+            link: if guest {
+                Link::Unavailable
+            } else if relay_available {
+                Link::Starting
+            } else {
+                Link::Ended
+            },
             error: None,
-            paste_mode: false,
+            paste_mode: !guest && !relay_available,
             guide: cx.new(CookieGuide::new),
             paste,
             submitting: false,
@@ -87,7 +95,7 @@ impl SignInView {
             title_focused: false,
             _link: None,
         };
-        if !guest {
+        if !guest && relay_available {
             view.start_link(cx);
         }
         view
@@ -134,7 +142,7 @@ impl SignInView {
     pub fn back(&mut self, cx: &mut Context<Self>) {
         if self.protecting {
             cx.emit(SignInEvent::Done);
-        } else if self.paste_mode {
+        } else if self.paste_mode && cx.global::<AppGraph>().remote.has_service() {
             self.paste_mode = false;
             self.error = None;
             cx.notify();
