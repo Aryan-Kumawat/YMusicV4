@@ -408,7 +408,7 @@ private fun AppRoot(
         val discoverTabs = remember(graph) { discoverTabsFor(graph) }
         var discoverTab by rememberSaveable {
             val saved = graph.settings.flow(AppSettings.lastDiscoverTab).value
-            // Trending music on a fresh install — Home stays empty until YouTube has watch history.
+            // Crimson opens the general feed. The music surface has its own navigation entry.
             mutableStateOf(discoverTabs.firstOrNull { it.key == saved } ?: if (graph.crimsonPhone) DiscoverTab.Home else DiscoverTab.Music)
         }
         LaunchedEffect(discoverTab) { graph.settings.put(AppSettings.lastDiscoverTab, discoverTab.key) }
@@ -1703,11 +1703,13 @@ private fun DiscoverFeed(
             } else {
                 null
             }
-        CompositionLocalProvider(LocalRemoveFromTopTracks provides removeFromTopTracks) {
+        CompositionLocalProvider(
+            LocalRemoveFromTopTracks provides removeFromTopTracks,
+            LocalVideoHome provides graph.crimsonPhone,
+        ) {
             FeedList(
                 session.pager,
                 coordinator,
-                onPlayItem = if (graph.crimsonPhone) coordinator::watch else null,
                 emptyMessage = stringResource(
                     when (tab) {
                         DiscoverTab.Music -> Res.string.discover_no_trending
@@ -1722,7 +1724,9 @@ private fun DiscoverFeed(
                     null
                 },
                 onOpen = onOpen,
-                onPlayItem = if (tab == DiscoverTab.TopTracks) {
+                onPlayItem = if (graph.crimsonPhone) {
+                    coordinator::watch
+                } else if (tab == DiscoverTab.TopTracks) {
                     { tapped ->
                         val videos = (session.pager.state.value as? Pager.State.Ready)
                             ?.sections.orEmpty()

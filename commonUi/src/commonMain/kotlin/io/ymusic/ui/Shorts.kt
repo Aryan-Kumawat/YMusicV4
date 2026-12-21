@@ -16,6 +16,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -69,6 +72,38 @@ import org.jetbrains.compose.resources.stringResource
 
 private val shade = Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent, Color(0xEE09050A)))
 private val glass = Color(0x990B090E)
+
+@Composable
+internal fun CrimsonVideoCard(item: YtFeedItem, actions: ItemActions, modifier: Modifier, onPlay: () -> Unit) {
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val scale = animateFloatAsState(if (pressed) 0.97f else 1f)
+    val shape = RoundedCornerShape(20.dp)
+    Column(
+        modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 9.dp)
+            .graphicsLayer {
+                scaleX = scale.value
+                scaleY = scale.value
+            }
+            .clip(shape)
+            .background(Brush.verticalGradient(listOf(Color(0xFF3B101E), Color(0xFF171216))))
+            .clickable(interactionSource = source, indication = null, onClick = onPlay),
+    ) {
+        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f)) {
+            ThumbImage(item.thumbs, shape)
+            Badges(item, Modifier.align(Alignment.BottomEnd).padding(10.dp), 12, 16.dp)
+            WatchedBar(item, Modifier.align(Alignment.BottomCenter))
+        }
+        Row(Modifier.fillMaxWidth().padding(start = 15.dp, top = 10.dp, bottom = 14.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text(item.title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 17.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                val meta = listOfNotNull(item.subtitleLine1 ?: item.channelTitle, item.subtitleLine2).joinToString(" · ")
+                if (meta.isNotEmpty()) Text(meta, Modifier.padding(top = 4.dp), color = Color(0xFFCEBEC5), fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            MoreMenu(actions, hitSize = 48.dp)
+        }
+    }
+}
 
 @Composable
 internal fun ShortsShelf(items: List<YtFeedItem>, coordinator: PlaybackCoordinator) {
