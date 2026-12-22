@@ -15,10 +15,12 @@ impl Global for Accounts {}
 
 pub struct AccountController {
     pub signed_in: bool,
-    /// `None` while signed out, or when the fetch failed and the cookie gate's answer stands.
+    /// Present after the provider has confirmed the session.
     pub account: Option<YtAccountInfo>,
     /// False until the startup probe (or a post-sign-in fetch) finishes.
     pub profile_ready: bool,
+    pub profile_error: Option<String>,
+    revision: u64,
     log: Logger,
 }
 
@@ -28,8 +30,9 @@ impl AccountController {
     /// Probes the saved jar at once, so a signed-in user comes back signed in.
     pub fn new(cx: &mut Context<Self>) -> Self {
         let log = cx.global::<AppGraph>().log.fork("login");
-        let controller = Self { signed_in: false, account: None, profile_ready: false, log };
-        controller.probe(cx);
+        let controller =
+            Self { signed_in: false, account: None, profile_ready: false, profile_error: None, revision: 0, log };
+        controller.probe(false, cx);
         controller
     }
 
@@ -37,68 +40,39 @@ impl AccountController {
         cx.global::<Accounts>().0.clone()
     }
 
-    fn probe(&self, cx: &mut Context<Self>) {
+    fn probe(&self, refresh: bool, cx: &mut Context<Self>) {
+        let revision = self.revision;
         let (engine, log) = (cx.global::<AppGraph>().engine(), self.log.clone());
         let probe = on_core(cx, async move {
-            let signed_in = match engine.login_status(&log).await {
-                Ok(signed_in) => signed_in,
-                Err(error) => {
-                    log.warn("startup login-status probe failed", Some(&error));
-                    false
-                }
-            };
-            if !signed_in {
-                return (false, None);
+            if !engine.login_status(&log).await? {
+                return Ok(None);
             }
-            match engine.account_info(false, &log).await {
-                Ok(account) => (true, Some(account)),
-                Err(error) => {
-                    log.warn("account info fetch failed", Some(&error));
-                    (true, None)
-                }
+            if refresh {
+                engine.refresh_session(&log).await?;
             }
+            engine.account_info(true, &log).await.map(Some)
         });
         cx.spawn(async move |this, cx| {
-            let Some((signed_in, account)) = probe.await else { return };
+            let result = probe.await;
             this.update(cx, |controller, cx| {
-                controller.signed_in = signed_in;
-                if account.as_ref().is_some_and(|account| !account.signed_in) {
-                    // No account behind the cookies: the jar was revoked remotely.
-                    controller.sign_out(cx);
-                } else {
-                    controller.account = account;
+                if controller.revision != revision {
+                    return;
                 }
-                controller.profile_ready = true;
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// After the sign-in screen's cookie gate passed: re-scrape the session under the new cookies,
-    /// pull the account card, then everything reloads under the new identity.
-    pub fn on_login_complete(&mut self, cx: &mut Context<Self>) {
-        self.profile_ready = false;
-        self.signed_in = true;
-        cx.notify();
-        let (engine, log) = (cx.global::<AppGraph>().engine(), self.log.clone());
-        let fetch = on_core(cx, async move {
-            if let Err(error) = engine.refresh_session(&log).await {
-                log.warn("post-login session refresh failed", Some(&error));
-            }
-            match engine.account_info(true, &log).await {
-                Ok(account) => Some(account),
-                Err(error) => {
-                    log.warn("post-login account fetch failed", Some(&error));
-                    None
+                match result {
+                    Some(Ok(Some(account))) if !account.signed_in => {
+                        controller.sign_out(cx);
+                        return;
+                    }
+                    Some(Ok(account)) => {
+                        controller.signed_in = account.is_some();
+                        controller.account = account;
+                    }
+                    Some(Err(error)) => {
+                        controller.log.warn("account check failed", Some(&error));
+                        controller.profile_error = Some(crate::feed::error_text(&error));
+                    }
+                    None => controller.profile_error = Some(ym_i18n::t(ym_i18n::Str::ErrorNetwork).to_owned()),
                 }
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            let account = fetch.await.flatten();
-            this.update(cx, |controller, cx| {
-                controller.account = account;
                 controller.profile_ready = true;
                 cx.notify();
                 cx.emit(AccountChanged);
@@ -108,15 +82,39 @@ impl AccountController {
         .detach();
     }
 
-    /// The bundle's logout and an anonymous session refresh; signed out either way.
+    /// Both a new login and a retry must bypass stale session and account caches.
+    pub fn on_login_complete(&mut self, cx: &mut Context<Self>) {
+        self.begin_change(cx);
+        self.probe(true, cx);
+    }
+
+    fn begin_change(&mut self, cx: &mut Context<Self>) {
+        self.revision += 1;
+        self.profile_ready = false;
+        self.profile_error = None;
+        self.signed_in = false;
+        self.account = None;
+        cx.notify();
+    }
+
+    /// Keep personalized feeds closed until logout has completed.
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.begin_change(cx);
+        let revision = self.revision;
         let (engines, log) = (cx.global::<AppGraph>().engines.clone(), self.log.clone());
         let done = on_core(cx, async move { crate::signin::sign_out(engines, &log).await });
         cx.spawn(async move |this, cx| {
-            done.await;
+            let result = done.await;
             this.update(cx, |controller, cx| {
-                controller.signed_in = false;
-                controller.account = None;
+                if controller.revision != revision {
+                    return;
+                }
+                controller.profile_error = match result {
+                    Some(Ok(())) => None,
+                    Some(Err(error)) => Some(crate::feed::error_text(&error)),
+                    None => Some(ym_i18n::t(ym_i18n::Str::ErrorNetwork).to_owned()),
+                };
+                controller.profile_ready = true;
                 cx.notify();
                 cx.emit(AccountChanged);
             })

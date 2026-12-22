@@ -707,6 +707,12 @@ private fun androidx.compose.foundation.lazy.LazyListScope.feedSection(
             )
         }
     }
+    if (coordinator.graph.crimsonPhone && section.items.isNotEmpty() &&
+        section.items.all { it.url == "/shorts/" + it.id }
+    ) {
+        item { ShortsShelf(section.items, coordinator) }
+        return
+    }
     // A tag section (Explore's Moods & genres, its entry buttons) is a wrap of navigation pills, not
     // list rows or grid cards. A long wrap (37 mood/genre tiles) collapses to a couple rows behind a
     // "Show more" toggle — the header's chevron and the button below both expand it.
@@ -734,6 +740,21 @@ private fun androidx.compose.foundation.lazy.LazyListScope.feedSection(
     if (columns == 1) {
         items(shown.size, key = { keys[it] }) { i ->
             val item = shown[i]
+            if (LocalVideoHome.current && item.kind == YtFeedItem.KIND_VIDEO) {
+                CrimsonVideoCard(
+                    item,
+                    itemActions(item, coordinator),
+                    moreFocus.item(firstIndex + i).then(sectionFocus.item(i)),
+                ) {
+                    if (item.url == "/shorts/" + item.id) {
+                        val reels = section.items.filter { it.url == "/shorts/" + it.id }
+                        coordinator.shorts(reels, reels.indexOf(item))
+                    } else {
+                        coordinator.watch(item)
+                    }
+                }
+                return@items
+            }
             FeedListItem(
                 item,
                 actions = itemActions(item, coordinator),
@@ -854,6 +875,8 @@ private fun rememberItemClick(
 internal val LocalRemoveFromYtPlaylist = compositionLocalOf<((YtFeedItem) -> Unit)?> { null }
 
 /** Overflow "Remove" on Discover Top tracks. Null everywhere else hides the item. */
+internal val LocalVideoHome = compositionLocalOf { false }
+
 internal val LocalRemoveFromTopTracks = compositionLocalOf<((YtFeedItem) -> Unit)?> { null }
 
 @Composable

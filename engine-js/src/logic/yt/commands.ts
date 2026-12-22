@@ -116,7 +116,7 @@ onAccept(
         await getSession(0);
         const home = await consumeScrapedHomeData();
         if (home.data != null) {
-          await writePage(out, collectPage(home.data));
+          await writePage(out, collectPage(home.data, { shorts: true }));
           return;
         }
       } else if (!homeBootstrapUsed) {
@@ -128,7 +128,8 @@ onAccept(
         }
       }
     }
-    await writePage(out, await browsePage(fields, hostLogger(args, "yt/home")));
+    const root = await innertubeJson("browse", fields, hostLogger(args, "yt/home"));
+    await writePage(out, collectPage(root, { shorts: true }));
   }),
 );
 
@@ -148,7 +149,7 @@ async function bootstrapHomePage(): Promise<WireFeedPage | undefined> {
     await getSession(0);
     home = await consumeScrapedHomeData();
   }
-  return home.data == null ? undefined : collectPage(home.data);
+  return home.data == null ? undefined : collectPage(home.data, { shorts: true });
 }
 
 // The signed-in Library feed ("/feed/you"): {"continuation"?}. The account's own shelves —

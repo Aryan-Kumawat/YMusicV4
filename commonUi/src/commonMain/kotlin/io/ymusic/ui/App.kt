@@ -116,6 +116,8 @@ import io.ymusic.dynamicengine.yt.YtFeedItem
 import io.ymusic.dynamicengine.yt.YtFeedPage
 import io.ymusic.dynamicengine.yt.YtLinkTarget
 import io.ymusic.dynamicengine.yt.YtSection
+import io.ymusic.dynamicengine.yt.YtSectionHeader
+import io.ymusic.dynamicengine.yt.search
 import io.ymusic.dynamicengine.yt.extractAccountLibrary
 import io.ymusic.dynamicengine.yt.extractHomeFeed
 import io.ymusic.dynamicengine.yt.extractMusicBrowse
@@ -241,7 +243,11 @@ fun App(
     val tag by graph.uiLanguage.collectAsStateWithLifecycle()
     val themePref by remember(graph) { graph.settings.flow(AppSettings.theme) }.collectAsStateWithLifecycle()
     val accentPref by remember(graph) { graph.settings.flow(AppSettings.themeAccent) }.collectAsStateWithLifecycle()
-    val palette = designPaletteFor(themePref, androidx.compose.foundation.isSystemInDarkTheme(), accentPref)
+    val palette = designPaletteFor(
+        if (graph.crimsonPhone && themePref == "dark") "amoled" else themePref,
+        androidx.compose.foundation.isSystemInDarkTheme(),
+        if (graph.crimsonPhone && accentPref.isBlank()) "FF234B" else accentPref,
+    )
     var section by sectionState
     LaunchedEffect(graph.settings) {
         snapshotFlow { sectionState.value }
@@ -404,8 +410,8 @@ private fun AppRoot(
         val discoverTabs = remember(graph) { discoverTabsFor(graph) }
         var discoverTab by rememberSaveable {
             val saved = graph.settings.flow(AppSettings.lastDiscoverTab).value
-            // Trending music on a fresh install — Home stays empty until YouTube has watch history.
-            mutableStateOf(discoverTabs.firstOrNull { it.key == saved } ?: DiscoverTab.Music)
+            // Crimson opens the general feed. The music surface has its own navigation entry.
+            mutableStateOf(discoverTabs.firstOrNull { it.key == saved } ?: if (graph.crimsonPhone) DiscoverTab.Home else DiscoverTab.Music)
         }
         LaunchedEffect(discoverTab) { graph.settings.put(AppSettings.lastDiscoverTab, discoverTab.key) }
         // Live swipe progress (−1..1) so the Discover underline tracks the drag, not just the commit.
@@ -651,7 +657,12 @@ private fun AppRoot(
         }
         // The YouTube sign-in browser — single-instance like search: reopening (from the Account tab
         // preface or a future gated action like Subscribe) raises the existing layer.
-        val openLogin: () -> Unit = {
+        val openLogin: () -> Unit = login@{
+            graph.browserLibrary?.let {
+                afterSignIn = null
+                it.launch()
+                return@login
+            }
             val existing = layers.indexOfFirst { it is AppLayer.Login }
             when {
                 existing >= 0 && existing == layers.lastIndex -> Unit
@@ -1491,7 +1502,10 @@ enum class DiscoverTab(val key: String, val label: StringResource, val icon: Ima
 
 /** A guest has no account and keeps no YouTube play history: no Account, no Top tracks. */
 internal fun discoverTabsFor(graph: AppGraph): List<DiscoverTab> =
-    DiscoverTab.entries.filter { !graph.guest || (it != DiscoverTab.Account && it != DiscoverTab.TopTracks) }
+    DiscoverTab.entries.filter {
+        (!graph.guest || (it != DiscoverTab.Account && it != DiscoverTab.TopTracks)) &&
+            (!graph.crimsonPhone || (it != DiscoverTab.Music && it != DiscoverTab.TopTracks))
+    }
 
 /** Icon tabs with the 2dp underline indicator spanning the tab; [inline] is the app-bar form (capped-width
  *  icon tabs), otherwise the tabs split the row's width evenly. A single
@@ -1598,7 +1612,9 @@ private fun DiscoverFeed(
     if (tab == DiscoverTab.Account) {
         // The user/library tab: spinner until the profile probe finishes, then the sign-in
         // preface when logged out or the account library when in.
-        if (!profileReady) {
+        if (graph.browserLibrary != null) {
+            BrowserCollection(graph.browserLibrary, onOpen)
+        } else if (!profileReady) {
             CenteredBox { CircularProgressIndicator() }
         } else if (signedIn) {
             // Cached like the other tabs (cleared with them on a locale/login epoch change).
@@ -1656,7 +1672,26 @@ private fun DiscoverFeed(
                         val page = graph.engines.extractHomeFeed(continuation = continuation, logger = log, refresh = refresh)
                         // Home is a music app's front door: music first (per section —
                         // reordering across sections would tear headers off their items).
-                        page.copy(sections = page.sections.map { it.copy(items = rankMusicFirst(it.items)) })
+                        when {
+                            !graph.crimsonPhone -> page.copy(sections = page.sections.map { it.copy(items = rankMusicFirst(it.items)) })
+                            continuation != null || page.sections.any { it.items.isNotEmpty() } -> page
+                            else -> {
+                                // A fresh account can have no Home results. Keep search continuations out of Home.
+                                val query = "Gaming India"
+                                val videos = try {
+                                    graph.engines.search(query = query).sections.flatMap { it.items }
+                                        .filter { it.kind == YtFeedItem.KIND_VIDEO && !it.live }
+                                        .distinctBy { it.id }.take(20)
+                                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                                    throw cancel
+                                } catch (_: Exception) {
+                                    emptyList()
+                                }
+                                if (videos.isEmpty()) page else YtFeedPage(
+                                    sections = listOf(YtSection(header = YtSectionHeader(title = query), items = videos)),
+                                )
+                            }
+                        }
                     }
                     FeedSession(
                         scope,
@@ -1689,10 +1724,17 @@ private fun DiscoverFeed(
             } else {
                 null
             }
-        CompositionLocalProvider(LocalRemoveFromTopTracks provides removeFromTopTracks) {
+        CompositionLocalProvider(
+            LocalRemoveFromTopTracks provides removeFromTopTracks,
+            LocalVideoHome provides graph.crimsonPhone,
+        ) {
+            val shelf = if (graph.crimsonPhone && tab == DiscoverTab.Home) rememberShorts(session.pager, coordinator) else emptyList()
             FeedList(
                 session.pager,
                 coordinator,
+                topContent = if (shelf.isEmpty()) null else {
+                    { ShortsShelf(shelf, coordinator) }
+                },
                 emptyMessage = stringResource(
                     when (tab) {
                         DiscoverTab.Music -> Res.string.discover_no_trending
@@ -1707,7 +1749,9 @@ private fun DiscoverFeed(
                     null
                 },
                 onOpen = onOpen,
-                onPlayItem = if (tab == DiscoverTab.TopTracks) {
+                onPlayItem = if (graph.crimsonPhone) {
+                    coordinator::watch
+                } else if (tab == DiscoverTab.TopTracks) {
                     { tapped ->
                         val videos = (session.pager.state.value as? Pager.State.Ready)
                             ?.sections.orEmpty()

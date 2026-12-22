@@ -442,6 +442,14 @@ fun NowPlayingScreen(
     onOpenChannel: (url: String, title: String) -> Unit = { _, _ -> },
     onLogin: () -> Unit = {},
 ) {
+    val reelId by coordinator.shortsQueue
+    if (reelId != null) {
+        val reel by coordinator.player.queue.collectAsStateWithLifecycle()
+        if (reel.queueId == reelId && reel.currentItem != null) {
+            ShortsViewer(coordinator, onClose)
+            return
+        }
+    }
     var fullscreen by remember { mutableStateOf(graph.pip.fullscreenRequested.value) }
     val fullscreenRequested by graph.pip.fullscreenRequested.collectAsStateWithLifecycle()
     LaunchedEffect(fullscreenRequested) {
@@ -1087,7 +1095,7 @@ private fun PlaybackStatus.isBufferingOrLoading(): Boolean = when (val s = state
 
 /** Stays on the video while overlay chrome auto-hides; transport play/pause stays tappable. */
 @Composable
-private fun BoxScope.BufferingIndicator(
+internal fun BoxScope.BufferingIndicator(
     status: PlaybackStatus,
     size: Dp = 72.dp,
     strokeWidth: Dp = 3.dp,

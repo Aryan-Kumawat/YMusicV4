@@ -92,8 +92,8 @@ pub async fn await_device_link(
 }
 
 /// The JVM AccountController.signOut: the bundle's logout (it drops the auth cookies and keeps the
-/// visitor ones), then an anonymous session refresh. The caller shows signed-out either way.
-pub async fn sign_out(engines: Arc<EngineManager>, log: &Logger) {
+/// visitor ones), then an anonymous session refresh. A failed logout must not reopen Home under a potentially live session.
+pub async fn sign_out(engines: Arc<EngineManager>, log: &Logger) -> Result<(), EngineError> {
     let engine = engines.current();
     if let Err(error) = engine.logout(log).await {
         if error.kind == ym_engine::ErrorKind::Network {
@@ -101,8 +101,10 @@ pub async fn sign_out(engines: Arc<EngineManager>, log: &Logger) {
         } else {
             log.capture_error("logout failed, the jar may stay authenticated", &error);
         }
+        return Err(error);
     }
     if let Err(error) = engine.refresh_session(log).await {
         log.warn("post-logout session refresh failed", Some(&error));
     }
+    Ok(())
 }

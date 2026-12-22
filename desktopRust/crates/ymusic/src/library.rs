@@ -2694,6 +2694,61 @@ impl Render for LibraryView {
 
         let mut body = v_flex().w_full().pt_1().pb_4().px(px(if grid { GRID_PADDING } else { 0. }));
         body = body.child(div().mx(px(if grid { -GRID_PADDING } else { 0. })).child(self.toolbar(cx)));
+        if open_playlist.is_some() && song_count > 0 && !selecting {
+            let total = shown.iter().filter_map(|song| song.duration_ms).filter(|ms| *ms > 0).sum::<i64>();
+            let mut summary = ym_i18n::plural(ym_i18n::Plural::NSongs, song_count as i64, &[&song_count]);
+            if total > 0 {
+                summary.push_str(&format!("   ·   {}", clock(total)));
+            }
+            let sorted = matches!(open_playlist, Some(OpenPlaylist::User(_)))
+                && self.sort_state("playlist.songs").index != PLAYLIST_MANUAL_SORT;
+            body = body.child(
+                h_flex()
+                    .mx_3()
+                    .my_2()
+                    .px_4()
+                    .py_3()
+                    .gap_3()
+                    .rounded(px(16.))
+                    .bg(linear_gradient(
+                        110.,
+                        linear_color_stop(rgb(0x73132b), 0.),
+                        linear_color_stop(rgb(0x1b101b), 1.),
+                    ))
+                    .items_center()
+                    .text_color(white())
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().font_bold().text_lg().child(song_list_label.clone()))
+                            .child(div().text_sm().text_color(rgb(0xe3c9d2)).child(summary)),
+                    )
+                    .when(sorted, |row| {
+                        row.child(Button::new("playlist-original").rounded_full().label("Restore order").on_click(
+                            cx.listener(|view, _, _, cx| {
+                                view.set_sort(
+                                    "playlist.songs",
+                                    SortState { index: PLAYLIST_MANUAL_SORT, descending: false },
+                                    cx,
+                                )
+                            }),
+                        ))
+                    })
+                    .child(
+                        Button::new("playlist-ordered")
+                            .rounded_full()
+                            .icon(MaterialIcon::PlayArrow)
+                            .label("Play in order")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                let items: Vec<_> = view.shown_items().iter().map(QueueItem::from_local).collect();
+                                if !items.is_empty() {
+                                    cx.emit(PlayLocal { items, index: 0, shuffle: Some(false) });
+                                }
+                            })),
+                    ),
+            );
+        }
         let empty = card_count == 0 && song_count == 0;
         if card_count > 0 {
             body = body.child(card_stops.wrap(card_block.id("library-cards"), Some(self.tab.label().into()), cx));

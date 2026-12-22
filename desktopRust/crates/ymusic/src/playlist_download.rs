@@ -1,5 +1,5 @@
-//! Download a whole YouTube playlist: every loaded video listed with a box (all start unchecked,
-//! Load more's too), one set of picks for all of them (the Quick download preset's fields), the
+//! Download a playlist. Music preselects missing tracks and loads additional pages.
+//! All picks share the Quick download preset fields, the
 //! folder, an index prefix for the file names and an optional Library playlist the songs join.
 
 use std::collections::HashSet;
@@ -73,6 +73,7 @@ pub struct PlaylistDownload {
     preset: QuickPreset,
     languages: Vec<YtLocaleOption>,
     offline: HashSet<String>,
+    music: Option<crate::offline::SongIndex>,
     playlists: Vec<Playlist>,
     target: Option<Playlist>,
     folder: Option<PathBuf>,
@@ -90,7 +91,9 @@ impl PlaylistDownload {
         let scroll = ScrollHandle::new();
         let graph = cx.global::<AppGraph>();
         let folder = download_folder(graph.settings.as_ref());
+        let music = matches!(source, FeedSource::MusicBrowse(_));
         let mut view = Self {
+            music: None,
             source,
             title,
             videos: Vec::new(),
@@ -100,7 +103,7 @@ impl PlaylistDownload {
             seen: HashSet::new(),
             checked: HashSet::new(),
             index_prefix: false,
-            preset: saved_preset(cx),
+            preset: if music { crate::quick_download::music_preset(cx) } else { saved_preset(cx) },
             languages: Vec::new(),
             offline: HashSet::new(),
             playlists: Vec::new(),
@@ -112,15 +115,77 @@ impl PlaylistDownload {
             bar_focus: FocusList::new(None),
         };
         view.add_videos(page);
+        if music && view.continuation.is_some() {
+            view.loading_more = true;
+            let (engine, history, log) = (graph.engine(), graph.history.clone(), graph.log.fork("music-playlist"));
+            let source = view.source.clone();
+            let mut token = view.continuation.clone();
+            cx.spawn(async move |this, cx| {
+                let mut seen = HashSet::new();
+                while let Some(next) = token.take() {
+                    if seen.len() >= 60 || !seen.insert(next.clone()) {
+                        break;
+                    }
+                    let (engine, history, log, source) = (engine.clone(), history.clone(), log.clone(), source.clone());
+                    let Ok(load) = this.update(cx, |_, cx| {
+                        on_core(cx, async move {
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                source.load(engine, history, Some(next), log),
+                            )
+                            .await
+                        })
+                    }) else {
+                        return;
+                    };
+                    let Some(Ok(Ok(page))) = load.await else { break };
+                    token = page.continuation.clone();
+                    if this
+                        .update(cx, |view, cx| {
+                            view.continuation = token.clone();
+                            view.add_videos(&page);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                this.update(cx, |view, cx| {
+                    view.loading_more = false;
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        let songs = music.then(|| crate::offline::songs(cx));
         let languages = load_languages(cx);
         let offline = offline_ids(cx);
         let media = cx.global::<AppGraph>().media.clone();
         let playlists = on_core(cx, async move { tokio::task::spawn_blocking(move || media.playlists()).await });
         cx.spawn(async move |this, cx| {
-            let (languages, offline, playlists) = futures::join!(languages, offline, playlists);
+            let library = if let Some(songs) = songs { Some(songs.await) } else { None };
+            let offline = offline.await;
+            this.update(cx, |view, cx| {
+                view.offline = offline;
+                if let Some(library) = library {
+                    for video in &view.videos {
+                        if library.matches(video) {
+                            view.offline.insert(video.id.clone());
+                        }
+                        if !video.live && !view.offline.contains(&video.id) {
+                            view.checked.insert(video.id.clone());
+                        }
+                    }
+                    view.music = Some(library);
+                }
+                cx.notify();
+            })
+            .ok();
+            let (languages, playlists) = futures::join!(languages, playlists);
             this.update(cx, |view, cx| {
                 view.languages = languages;
-                view.offline = offline;
                 match playlists {
                     Some(Ok(Ok(playlists))) => view.playlists = playlists,
                     Some(Ok(Err(error))) => {
@@ -142,6 +207,14 @@ impl PlaylistDownload {
     fn add_videos(&mut self, page: &YtFeedPage) {
         for video in page.sections.iter().flat_map(|section| section.items.iter()).filter(|item| item.kind == "video") {
             if self.seen.insert(video.id.clone()) {
+                if let Some(index) = &self.music {
+                    if index.matches(video) {
+                        self.offline.insert(video.id.clone());
+                    }
+                    if !video.live && !self.offline.contains(&video.id) {
+                        self.checked.insert(video.id.clone());
+                    }
+                }
                 self.videos.push(video.clone());
             }
         }
@@ -613,7 +686,11 @@ impl PlaylistDownload {
     fn download_button(&self, count: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let enabled = count > 0;
-        let label = plural(Plural::PlaylistDownloadAction, count as i64, &[&count]);
+        let label = if self.music.is_some() {
+            format!("Download {count} {}", if count == 1 { "song" } else { "songs" })
+        } else {
+            plural(Plural::PlaylistDownloadAction, count as i64, &[&count])
+        };
         let fill = download_primary(cx);
         let button = div()
             .id("playlist-download")
@@ -713,7 +790,21 @@ impl Render for PlaylistDownload {
             .rows
             .render(videos.len(), 0., kept, window, |index| self.row(index, &videos[index], cx).into_any_element());
         let rows = self.focus.container(div().w_full().max_w(px(CONTENT_MAX_WIDTH)).child(rows), row_stops, cx);
-        let body = v_flex().w_full().items_center().child(self.header(cx)).child(self.options(cx)).child(rows);
+        let body = v_flex()
+            .w_full()
+            .items_center()
+            .when(self.music.is_some(), |body| {
+                body.child(div().py_2().text_sm().child(if self.loading_more {
+                    "Loading more songs…"
+                } else if self.continuation.is_some() {
+                    "Partial playlist · Load more to retry"
+                } else {
+                    "Missing songs selected · Your online playlist stays intact"
+                }))
+            })
+            .child(self.header(cx))
+            .child(self.options(cx))
+            .child(rows);
         let theme = cx.theme().clone();
         v_flex()
             .size_full()

@@ -17,6 +17,7 @@ tools
 # The dev setup scripts are shared; the rest of the root tools/ stays private.
 !/tools/
 /tools/*
+!/tools/crimson-auth/
 !/tools/dev-data.sh
 !/tools/dev-worktree.sh
 test-cache

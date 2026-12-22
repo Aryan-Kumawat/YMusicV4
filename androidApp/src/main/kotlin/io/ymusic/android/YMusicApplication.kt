@@ -231,6 +231,7 @@ class YMusicApplication : Application() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + uncaught("app-default"))
 
     /** Main-thread, app-lifetime scope for playback glue (service start, audio focus). */
+    internal val crimsonAccount by lazy { CrimsonAccount(this) }
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + uncaught("app-main"))
 
     /** The home-screen player widgets; live once the graph is built. */
@@ -443,8 +444,8 @@ class YMusicApplication : Application() {
             cookieJar = cookies,
             settings = settings,
             remoteFeature = { remoteConfig.awaitLoaded().features.getByKey(it) },
-            // Debug builds crash on an engine-thread stall (StrictMode-style); release only logs.
-            strictStints = BuildConfig.DEBUG,
+            // Log slow engine tasks on phones, including during emulator cold starts.
+            strictStints = BuildConfig.DEBUG && AndroidInputMode.isTelevision,
             // Every Sentry event and service call names the engine-js bundle that was live (start + each swap).
             onBackendVersion = { version ->
                 installSentryEngineVersion(version)
@@ -735,6 +736,8 @@ class YMusicApplication : Application() {
         return AppGraph(
             shared.engines,
             player,
+            crimsonPhone = !television,
+            browserLibrary = if (television) null else crimsonAccount,
             logger = rootLogger,
             playerCache = playerCache,
             systemAudioEffects = true,

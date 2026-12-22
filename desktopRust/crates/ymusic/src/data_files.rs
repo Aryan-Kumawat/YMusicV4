@@ -11,7 +11,12 @@ use crate::cookie_session::{COOKIE_JAR_SECRET, FALLBACK_KEY_SECRET};
 
 /// The JVM app's data dir, which a release build uses as its own.
 pub fn release_data_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_else(std::env::temp_dir).join(".ymusic")
+    // A separately packaged preview must never migrate or unlock an installed copy's profile.
+    let folder = match option_env!("YMUSIC_FEED_PREVIEW") {
+        Some("1") => ".ymusic-feed-preview",
+        _ => ".ymusic",
+    };
+    dirs::home_dir().unwrap_or_else(std::env::temp_dir).join(folder)
 }
 
 /// What [`prepare_data_dir`] had to do before the data dir could be used.

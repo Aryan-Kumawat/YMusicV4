@@ -68,6 +68,7 @@ pub struct AudioOnlyArt {
     /// The video box as last painted, in logical pixels.
     video_box: Rc<Cell<(i32, i32)>>,
     art: Option<ArtPictures>,
+    outgoing: Option<(Arc<RenderImage>, Instant)>,
     /// The picture being prepared and the box it is blurred for.
     preparing: Option<(ImageId, (f32, f32), Task<()>)>,
     source: Option<ArtSource>,
@@ -91,6 +92,7 @@ impl AudioOnlyArt {
             playback,
             video_box,
             art: None,
+            outgoing: None,
             preparing: None,
             source: None,
             loading: None,
@@ -179,9 +181,17 @@ impl AudioOnlyArt {
                     square: Arc::new(square),
                     backdrop: Arc::new(backdrop),
                 };
+                let switching = view.art.as_ref().is_some_and(|old| old.url != next.url);
                 if let Some(old) = view.art.replace(next) {
                     // The atlas keeps a picture until it is dropped.
-                    window.drop_image(old.square).ok();
+                    if let Some((previous, _)) = view.outgoing.take() {
+                        window.drop_image(previous).ok();
+                    }
+                    if switching && !crate::reorder::reduce_motion(cx) {
+                        view.outgoing = Some((old.square, Instant::now()));
+                    } else {
+                        window.drop_image(old.square).ok();
+                    }
                     window.drop_image(old.backdrop).ok();
                 }
                 view.preparing = None;
@@ -328,6 +338,36 @@ fn prepare(source: &RenderImage, box_size: (f32, f32)) -> Option<(RenderImage, R
     Some((RenderImage::new(vec![Frame::new(square)]), RenderImage::new(vec![Frame::new(backdrop)])))
 }
 
+/// Crop the outgoing image in place as each vertical strip folds away.
+/// The media controls never move and the incoming artwork is rendered once.
+pub(crate) fn artwork_wipe(width: f32, elapsed: Duration, image: impl Fn() -> AnyElement) -> Option<Div> {
+    let phase = elapsed.as_secs_f32() / 0.62;
+    if phase >= 1. || width <= 0. {
+        return None;
+    }
+    let mut mask = div().absolute().inset_0().overflow_hidden();
+    let step = width / 10.;
+    for i in 0..10 {
+        let progress = ((phase - i as f32 * 0.058) / 0.478).clamp(0., 1.);
+        let ease = progress * progress * (3. - 2. * progress);
+        let x = step * i as f32;
+        if ease < 1. {
+            mask = mask.child(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top_0()
+                    .bottom_0()
+                    .w(px((step + 0.65) * (1. - ease)))
+                    .overflow_hidden()
+                    .child(div().absolute().left(px(-x)).top_0().bottom_0().w(px(width)).child(image()))
+                    .child(div().absolute().inset_0().bg(black().opacity(0.62 * ease))),
+            );
+        }
+    }
+    Some(mask)
+}
+
 impl Render for AudioOnlyArt {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.last_render = Instant::now();
@@ -349,7 +389,9 @@ impl Render for AudioOnlyArt {
         let placeholder = missing.then(|| cx.theme().secondary);
         let backdrop = self.art.as_ref().filter(|_| !missing).map(|art| art.backdrop.clone());
         let waiting = shown.is_none() && backdrop.is_some();
-        let square = shown.map(|art| art.square.clone());
+        // Hold the last good cover until the replacement has decoded. A missing
+        // or failed URL still gets the placeholder, never the previous track.
+        let square = self.art.as_ref().filter(|_| !missing).map(|art| art.square.clone());
         let levels = self.levels.clone();
 
         let wave = canvas(
@@ -375,7 +417,26 @@ impl Render for AudioOnlyArt {
         )
         .size_full();
 
+        let transition = self.outgoing.as_ref().and_then(|(previous, start)| {
+            if crate::reorder::reduce_motion(cx) {
+                return None;
+            }
+            artwork_wipe(side, start.elapsed(), || {
+                img(previous.clone())
+                    .size_full()
+                    .rounded(px(ART_RADIUS))
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element()
+            })
+        });
+        if transition.is_some() {
+            window.request_animation_frame();
+        } else if let Some((previous, _)) = self.outgoing.take() {
+            window.drop_image(previous).ok();
+        }
         let art = div()
+            .relative()
+            .overflow_hidden()
             .size(px(side))
             .flex_shrink_0()
             .rounded(px(ART_RADIUS))
@@ -399,6 +460,7 @@ impl Render for AudioOnlyArt {
             .when_some(square, |frame, square| {
                 frame.child(img(square).size_full().rounded(px(ART_RADIUS)).object_fit(ObjectFit::Cover))
             })
+            .children(transition)
             .when_some(placeholder, |frame, grey| frame.bg(grey));
 
         div()
@@ -410,6 +472,11 @@ impl Render for AudioOnlyArt {
                 frame.child(img(backdrop).absolute().inset_0().size_full().object_fit(ObjectFit::Cover))
             })
             .when_some(placeholder, |frame, grey| frame.bg(grey))
+            .child(div().absolute().inset_0().bg(linear_gradient(
+                125.,
+                linear_color_stop(rgba(0xc3082880), 0.),
+                linear_color_stop(rgba(0x030304db), 1.),
+            )))
             .child(div().absolute().inset_0().bg(black().opacity(if waiting {
                 1. - (1. - BACKDROP_DIM) * (1. - BACKDROP_WAIT_DIM)
             } else {

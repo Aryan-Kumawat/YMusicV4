@@ -55,6 +55,9 @@ android {
 
     defaultConfig {
         applicationId = "io.ymusic.android"
+        val loginOrigin = providers.environmentVariable("CRIMSON_ORIGIN").orNull.orEmpty()
+        require(loginOrigin.isEmpty() || Regex("https://[a-zA-Z0-9.-]+").matches(loginOrigin))
+        buildConfigField("String", "CRIMSON_ORIGIN", "\"$loginOrigin\"")
         minSdk = Versions.minSdk
         targetSdk = Versions.targetSdk
         versionCode = versionCodeOffset + baseVersionCode

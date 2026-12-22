@@ -370,6 +370,33 @@ pub fn launch(target: DownloadTarget, window: &mut Window, cx: &mut App) {
         .detach();
 }
 
+pub fn music_preset(cx: &App) -> QuickPreset {
+    let mut preset = saved_preset(cx);
+    if preset.format.is_video() {
+        preset = QuickPreset::default(cx.global::<AppGraph>().downloads.ffmpeg_available());
+    }
+    preset.caption_language = None;
+    preset
+}
+
+pub fn save_song(target: DownloadTarget, window: &mut Window, cx: &mut App) {
+    let folder = usable_download_folder(window, cx);
+    let ids = offline_ids(cx);
+    window
+        .spawn(cx, async move |cx| {
+            if folder.await.is_none() || ids.await.contains(&target.video_id) {
+                return;
+            }
+            cx.update(|window, cx| {
+                let request = music_preset(cx).request(&target, "");
+                cx.global::<AppGraph>().downloads.enqueue(request);
+                window.push_notification(t(Str::DownloadAdded), cx);
+            })
+            .ok();
+        })
+        .detach();
+}
+
 fn enqueue(target: DownloadTarget, window: &mut Window, cx: &mut App) {
     let folder = usable_download_folder(window, cx);
     window

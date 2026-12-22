@@ -59,14 +59,51 @@ impl Render for ShortcutsHelp {
             window.defer(cx, move |window, cx| window.focus(&first, cx));
         }
         let theme = cx.theme().clone();
-        let stops = self.focus.list_stops(0..HELP.len(), window, cx);
+        let watch: &[(&[&str], &str)] = &[
+            (&["space"], "Watch · Play / pause"),
+            (&["m"], "Mute / restore volume"),
+            (&["up", "down"], "Player volume ±5%"),
+            (&["left", "right"], "Seek 5 seconds"),
+            (&["0", "9"], "Jump to 0–90%"),
+            (&["c"], "Toggle captions"),
+            (&["d"], "Watch · Discussion   /   Music · Queue or lyrics"),
+            (&["f"], "Toggle fullscreen"),
+            (&["t"], "Watch · Theatre   /   Music · Lyrics, then Focus"),
+            (&["w"], "Music · Karaoke / full lines"),
+            (&["i"], "Minimize player"),
+            (&["r"], "Set A, B or clear loop"),
+            (&["h"], "Watch · YMusic Home"),
+            (&["q"], "Show or hide queue"),
+            (&["n"], "Playback stats"),
+            (&["s"], "Cycle speed up to 2×"),
+            (&["shift-,", "shift-."], "Speed down / up by 0.25×"),
+            (&["shift-p", "shift-n"], "Previous / next video"),
+            (&["home", "end"], "Start / end"),
+            (&[",", "."], "Paused · Fine seek (~1 frame)"),
+            (&["ctrl-left", "ctrl-right"], "Previous / next chapter"),
+            (&["up", "down"], "Shorts · Previous / next"),
+            (&["v"], "Speed and pitch"),
+            (&["e"], "Equalizer"),
+            (&["z"], "Sleep timer"),
+            (&["p"], "Picture-in-picture"),
+            (&["b"], "Toggle marker for this video session"),
+            (&["g"], "Jump to next marker"),
+            (&["y"], "Copy timestamp link"),
+            (&["[", "]"], "Previous / next chapter"),
+        ];
+        let count = watch.len() + HELP.len();
+        let stops = self.focus.list_stops(0..count, window, cx);
         let mut rows = v_flex().id("shortcut-list").w_full().py_2();
-        for (index, row) in HELP.iter().enumerate() {
+        let entries = watch
+            .iter()
+            .map(|&(keys, label)| (keys, label, keys[0] == "0"))
+            .chain(HELP.iter().map(|row| (row.keys, t(row.label), row.range)));
+        for (index, (bindings, label, range)) in entries.enumerate() {
             let mut keys = h_flex().w(px(200.)).flex_shrink_0().flex_wrap().gap_1().items_center();
             let mut spoken_keys = Vec::new();
-            for (position, combo) in row.keys.iter().enumerate() {
+            for (position, combo) in bindings.iter().enumerate() {
                 if position > 0 {
-                    keys = keys.child(div().text_xs().text_color(theme.muted_foreground).child(if row.range {
+                    keys = keys.child(div().text_xs().text_color(theme.muted_foreground).child(if range {
                         "…"
                     } else {
                         ","
@@ -91,9 +128,8 @@ impl Render for ShortcutsHelp {
                     );
                 }
             }
-            let label = t(row.label);
             let line = list_item(h_flex().id(("shortcut", index)), index)
-                .aria_label(format!("{label}, {}", spoken_keys.join(if row.range { " … " } else { ", " })))
+                .aria_label(format!("{label}, {}", spoken_keys.join(if range { " … " } else { ", " })))
                 .w_full()
                 .gap_4()
                 .px(px(ROW_HORIZONTAL))
@@ -103,7 +139,7 @@ impl Render for ShortcutsHelp {
                 .child(div().flex_1().min_w_0().text_size(px(14.)).child(label));
             rows = rows.child(self.focus.item(index, line, cx));
         }
-        let close = HELP.len();
+        let close = count;
         let footer = press(
             &self.focus,
             close,
